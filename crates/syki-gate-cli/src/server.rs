@@ -1,0 +1,773 @@
+use crate::config::SykiGateConfig;
+use axum::body::Bytes;
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::convert::Infallible;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use syki_filter_core::layer0_secret::detect_layer0_spans;
+use syki_filter_core::layer1_rules::{detect_layer1_spans, DictEntry};
+use syki_filter_core::merge::merge_spans;
+use syki_filter_core::placeholder::PlaceholderFormat;
+use syki_filter_core::{DetectedSpan, EnabledGroups, FilterPreset};
+use syki_gate_core::attachment::{AttachmentExtractor, AttachmentPolicy};
+use syki_gate_core::cache::SpanCache;
+use syki_gate_core::sse_rehydrate::SseRehydrator;
+use syki_gate_core::vault::VaultStore;
+use syki_gate_engines::extractors::SafeAttachmentExtractor;
+use syki_gate_engines::worker::PiiWorkerHandle;
+use syki_gate_wire::anthropic::{
+    decode_request_body, derive_session_id, patch_outbound_request, rehydrate_inbound_response,
+    MaskMode, WireError,
+};
+use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
+use tokio_stream::wrappers::ReceiverStream;
+
+pub struct AppState {
+    pub config: SykiGateConfig,
+    pub bound_port: u16,
+    pub session_token: String,
+    pub worker: Option<PiiWorkerHandle>,
+    pub vaults: AsyncMutex<VaultStore>,
+    pub cache: Mutex<SpanCache>,
+    pub dict_hash: [u8; 32],
+    pub events_tx: broadcast::Sender<String>,
+    pub http_client: reqwest::Client,
+}
+
+impl AppState {
+    pub fn new(
+        config: SykiGateConfig,
+        bound_port: u16,
+        session_token: String,
+        worker: Option<PiiWorkerHandle>,
+    ) -> Arc<Self> {
+        let dict_hash = compute_dict_hash(&config.custom_dictionary);
+        let vaults = VaultStore::new(
+            config.vault_max_sessions,
+            Duration::from_secs(config.vault_idle_ttl_secs),
+            PlaceholderFormat::default(),
+        );
+        let cache = SpanCache::new(config.cache_capacity);
+        let (events_tx, _) = broadcast::channel(256);
+        let http_client = reqwest::Client::builder()
+            .build()
+            .expect("reqwest client");
+        Arc::new(Self {
+            config,
+            bound_port,
+            session_token,
+            worker,
+            vaults: AsyncMutex::new(vaults),
+            cache: Mutex::new(cache),
+            dict_hash,
+            events_tx,
+            http_client,
+        })
+    }
+}
+
+fn compute_dict_hash(dict: &[DictEntry]) -> [u8; 32] {
+    let serialized = serde_json::to_vec(dict).unwrap_or_default();
+    *blake3::hash(&serialized).as_bytes()
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn check_bearer(headers: &HeaderMap, expected_token: &str) -> bool {
+    let Some(val) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(tok) = val.strip_prefix("Bearer ") else {
+        return false;
+    };
+    constant_time_eq(tok.trim(), expected_token)
+}
+
+fn is_valid_loopback_host(host: &str, bound_port: u16) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "127.0.0.1"
+        || h == "localhost"
+        || h == format!("127.0.0.1:{bound_port}")
+        || h == format!("localhost:{bound_port}")
+}
+
+fn is_valid_loopback_origin(origin: &str, bound_port: u16) -> bool {
+    let o = origin.trim().to_ascii_lowercase();
+    o == "http://127.0.0.1"
+        || o == "http://localhost"
+        || o == format!("http://127.0.0.1:{bound_port}")
+        || o == format!("http://localhost:{bound_port}")
+}
+
+async fn host_origin_guard(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let host_ok = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|h| is_valid_loopback_host(h, state.bound_port))
+        .unwrap_or(false);
+
+    if !host_ok {
+        return (StatusCode::FORBIDDEN, "Forbidden: invalid Host header").into_response();
+    }
+
+    if let Some(origin_hdr) = req.headers().get(header::ORIGIN) {
+        let origin_ok = origin_hdr
+            .to_str()
+            .ok()
+            .map(|o| is_valid_loopback_origin(o, state.bound_port))
+            .unwrap_or(false);
+        if !origin_ok {
+            return (StatusCode::FORBIDDEN, "Forbidden: invalid Origin header").into_response();
+        }
+    }
+
+    next.run(req).await
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(handle_health))
+        .route("/mcp", post(handle_mcp))
+        .route("/v1/events", get(handle_events))
+        .route("/v1/messages", post(handle_anthropic_messages))
+        .route("/v1/messages/count_tokens", post(handle_anthropic_count_tokens))
+        .layer(middleware::from_fn_with_state(state.clone(), host_origin_guard))
+        .with_state(state)
+}
+
+async fn handle_health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "layer2_ready": state.worker.is_some(),
+        "preset": state.config.preset,
+    }))
+}
+
+async fn handle_events(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_bearer(&headers, &state.session_token) {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+
+    let mut rx = state.events_tx.subscribe();
+    let (tx, mpsc_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+    tokio::spawn(async move {
+        while let Ok(msg) = rx.recv().await {
+            if tx.send(Ok(Event::default().data(msg))).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    Sse::new(ReceiverStream::new(mpsc_rx))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+fn emit_event(state: &AppState, tool: &str, hit_count: usize, categories: &[String]) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let payload = json!({
+        "ts": ts,
+        "tool": tool,
+        "hit_count": hit_count,
+        "categories": categories,
+    })
+    .to_string();
+    let _ = state.events_tx.send(payload);
+}
+
+fn parse_preset(val: Option<&Value>, default_preset: FilterPreset) -> EnabledGroups {
+    let preset = match val.and_then(|v| v.as_str()) {
+        Some("minimal") => FilterPreset::Minimal,
+        Some("standard") => FilterPreset::Standard,
+        Some("strict") => FilterPreset::Strict,
+        _ => default_preset,
+    };
+    EnabledGroups::from_preset(preset)
+}
+
+async fn detect_all_spans(
+    state: &AppState,
+    text: &str,
+    enabled: EnabledGroups,
+) -> Result<Vec<DetectedSpan>, String> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let cache_key = {
+        let mut c = state.cache.lock().map_err(|_| "cache mutex poisoned".to_string())?;
+        let key = c.compute_key(text, enabled, &state.dict_hash);
+        if let Some(hit) = c.get(&key) {
+            return Ok(hit);
+        }
+        key
+    };
+
+    let mut all_spans = detect_layer0_spans(text);
+    all_spans.extend(detect_layer1_spans(
+        text,
+        &state.config.custom_dictionary,
+        enabled,
+    ));
+
+    if state.config.enable_layer2 && enabled.needs_layer2() {
+        let worker = state
+            .worker
+            .as_ref()
+            .ok_or_else(|| "Layer 2 ONNX engine unavailable (Fail-Closed)".to_string())?;
+        let l2_spans = worker
+            .extract_spans(text.to_string())
+            .await
+            .map_err(|e| format!("Layer 2 inference failed: {e}"))?;
+        for sp in l2_spans {
+            if enabled.is_category_enabled(sp.category) {
+                all_spans.push(sp);
+            }
+        }
+    }
+
+    let merged = merge_spans(text, all_spans).map_err(|e| format!("Span merge error: {e}"))?;
+
+    if let Ok(mut c) = state.cache.lock() {
+        c.insert(cache_key, merged.clone());
+    }
+    Ok(merged)
+}
+
+async fn handle_mcp(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<Value>,
+) -> Response {
+    if !check_bearer(&headers, &state.session_token) {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+
+    let session_id = headers
+        .get("X-Syki-Session")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string();
+
+    let id = req.get("id").cloned();
+    // Notification (no `id` or `id: null`): return 202 Accepted with empty body
+    if id.is_none() || id == Some(Value::Null) {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let req_id = id.unwrap();
+    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+
+    let result_json = match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "syki-gate", "version": env!("CARGO_PKG_VERSION") }
+        })),
+        "tools/list" => Ok(tools_list_payload()),
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or(Value::Null);
+            let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            dispatch_tool(&state, &session_id, name, args).await
+        }
+        _ => Err((-32601, format!("Method not found: {method}"))),
+    };
+
+    match result_json {
+        Ok(res) => Json(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": res
+        }))
+        .into_response(),
+        Err((code, message)) => Json(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": { "code": code, "message": message }
+        }))
+        .into_response(),
+    }
+}
+
+fn tools_list_payload() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "gate_mask",
+                "description": "Mask PII and secrets deterministically in a session-isolated vault.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string" },
+                        "preset": { "type": "string", "enum": ["minimal", "standard", "strict"] }
+                    },
+                    "required": ["text"]
+                }
+            },
+            {
+                "name": "gate_unmask",
+                "description": "Restore placeholders back to original values using the current session vault.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string" },
+                        "strict": { "type": "boolean" }
+                    },
+                    "required": ["text"]
+                }
+            },
+            {
+                "name": "gate_scan",
+                "description": "Scan text for PII/secrets and return counts and categories without masking.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string" },
+                        "preset": { "type": "string", "enum": ["minimal", "standard", "strict"] }
+                    },
+                    "required": ["text"]
+                }
+            },
+            {
+                "name": "gate_safe_read",
+                "description": "Safely read an allowed text or .xlsx file (visible sheets only) with automatic PII masking.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "mask": { "type": "boolean" },
+                        "preset": { "type": "string", "enum": ["minimal", "standard", "strict"] }
+                    },
+                    "required": ["path"]
+                }
+            }
+        ]
+    })
+}
+
+async fn dispatch_tool(
+    state: &AppState,
+    session_id: &str,
+    name: &str,
+    args: Value,
+) -> Result<Value, (i32, String)> {
+    match name {
+        "gate_mask" => {
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing 'text' argument".to_string()))?;
+            let enabled = parse_preset(args.get("preset"), state.config.preset);
+            let spans = detect_all_spans(state, text, enabled)
+                .await
+                .map_err(|e| (-32000, e))?;
+
+            let mask_res = {
+                let mut vs = state.vaults.lock().await;
+                vs.get_or_create_mut(session_id).apply_spans(text, &spans)
+            };
+
+            let cats: BTreeSet<String> = spans
+                .iter()
+                .map(|s| s.category.token_prefix().to_string())
+                .collect();
+            let cat_vec: Vec<String> = cats.into_iter().collect();
+            emit_event(state, "gate_mask", mask_res.hit_count, &cat_vec);
+
+            let out = json!({
+                "masked_text": mask_res.masked_text,
+                "hit_count": mask_res.hit_count,
+                "categories": cat_vec,
+            });
+            Ok(json!({
+                "content": [{ "type": "text", "text": out.to_string() }]
+            }))
+        }
+        "gate_unmask" => {
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing 'text' argument".to_string()))?;
+            let strict = args.get("strict").and_then(|v| v.as_bool()).unwrap_or(false);
+            let unmask_res = {
+                let mut vs = state.vaults.lock().await;
+                vs.get_or_create_mut(session_id).unmask(text, strict)
+            };
+            emit_event(state, "gate_unmask", unmask_res.restored_count, &[]);
+            let out = json!({
+                "restored_text": unmask_res.restored_text,
+                "restored_count": unmask_res.restored_count,
+                "missing_tokens": unmask_res.missing_tokens,
+            });
+            Ok(json!({
+                "content": [{ "type": "text", "text": out.to_string() }]
+            }))
+        }
+        "gate_scan" => {
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing 'text' argument".to_string()))?;
+            let enabled = parse_preset(args.get("preset"), state.config.preset);
+            let spans = detect_all_spans(state, text, enabled)
+                .await
+                .map_err(|e| (-32000, e))?;
+
+            let cats: BTreeSet<String> = spans
+                .iter()
+                .map(|s| s.category.token_prefix().to_string())
+                .collect();
+            let cat_vec: Vec<String> = cats.into_iter().collect();
+            emit_event(state, "gate_scan", spans.len(), &cat_vec);
+
+            let span_meta: Vec<Value> = spans
+                .iter()
+                .map(|s| {
+                    json!({
+                        "start": s.start,
+                        "end": s.end,
+                        "category": s.category,
+                        "layer": s.layer as u8,
+                        "irreversible": s.irreversible,
+                        "score": s.score,
+                    })
+                })
+                .collect();
+
+            let out = json!({
+                "hit_count": spans.len(),
+                "categories": cat_vec,
+                "spans": span_meta,
+            });
+            Ok(json!({
+                "content": [{ "type": "text", "text": out.to_string() }]
+            }))
+        }
+        "gate_safe_read" => {
+            let path_str = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing 'path' argument".to_string()))?;
+            let do_mask = args.get("mask").and_then(|v| v.as_bool()).unwrap_or(true);
+            let enabled = parse_preset(args.get("preset"), state.config.preset);
+
+            let policy = AttachmentPolicy {
+                allowed_roots: state.config.allowed_roots.clone(),
+                max_text_bytes: state.config.max_text_bytes,
+                max_xlsx_bytes: state.config.max_xlsx_bytes,
+                allow_hidden_sheets: false,
+            };
+
+            let extractor = SafeAttachmentExtractor;
+            let extracted = extractor
+                .extract(Path::new(path_str), &policy)
+                .map_err(|e| (-32000, format!("Safe read denied/failed: {e}")))?;
+
+            let mut total_hits = 0usize;
+            let mut cats = BTreeSet::new();
+            let mut out_blocks = Vec::with_capacity(extracted.blocks.len());
+
+            for block in extracted.blocks {
+                if do_mask {
+                    let spans = detect_all_spans(state, &block.content, enabled)
+                        .await
+                        .map_err(|e| (-32000, e))?;
+                    for s in &spans {
+                        cats.insert(s.category.token_prefix().to_string());
+                    }
+                    let masked = {
+                        let mut vs = state.vaults.lock().await;
+                        vs.get_or_create_mut(session_id)
+                            .apply_spans(&block.content, &spans)
+                    };
+                    total_hits += masked.hit_count;
+                    out_blocks.push(json!({
+                        "id": block.id,
+                        "kind": block.kind,
+                        "content": masked.masked_text,
+                        "hit_count": masked.hit_count,
+                    }));
+                } else {
+                    out_blocks.push(json!({
+                        "id": block.id,
+                        "kind": block.kind,
+                        "content": block.content,
+                        "hit_count": 0,
+                    }));
+                }
+            }
+
+            let cat_vec: Vec<String> = cats.into_iter().collect();
+            emit_event(state, "gate_safe_read", total_hits, &cat_vec);
+
+            let out = json!({
+                "blocks": out_blocks,
+                "warnings": extracted.warnings,
+                "has_hidden_sheets": extracted.has_hidden_sheets,
+                "has_comments": extracted.has_comments,
+                "total_hits": total_hits,
+                "categories": cat_vec,
+            });
+            Ok(json!({
+                "content": [{ "type": "text", "text": out.to_string() }]
+            }))
+        }
+        _ => Err((-32601, format!("Unknown tool: {name}"))),
+    }
+}
+
+async fn handle_anthropic_messages(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy_anthropic(state, "/v1/messages", headers, body, MaskMode::CommitToVault).await
+}
+
+async fn handle_anthropic_count_tokens(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy_anthropic(
+        state,
+        "/v1/messages/count_tokens",
+        headers,
+        body,
+        MaskMode::EphemeralReadOnly,
+    )
+    .await
+}
+
+async fn proxy_anthropic(
+    state: Arc<AppState>,
+    path: &str,
+    headers: HeaderMap,
+    raw_body: Bytes,
+    mode: MaskMode,
+) -> Response {
+    let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let ce = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok());
+
+    let decoded = match decode_request_body(&raw_body, ct, ce) {
+        Ok(b) => b,
+        Err(WireError::Forbidden(msg)) => return (StatusCode::FORBIDDEN, msg).into_response(),
+        Err(WireError::UnsupportedEncoding(enc)) => {
+            return (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                format!("Unsupported Content-Encoding: {enc}"),
+            )
+                .into_response()
+        }
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+
+    let mut json_body: Value = match serde_json::from_slice(&decoded) {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("Invalid JSON: {e}")).into_response(),
+    };
+
+    let header_sess = headers
+        .get("X-Syki-Session")
+        .and_then(|v| v.to_str().ok());
+    let session_id = derive_session_id(header_sess, &json_body);
+    let enabled = EnabledGroups::from_preset(state.config.preset);
+
+    let stats = {
+        let mut vaults = state.vaults.lock().await;
+        let vault = vaults.get_or_create_mut(&session_id);
+        let state_ref = Arc::clone(&state);
+        patch_outbound_request(&mut json_body, vault, mode, |txt| {
+            let st = Arc::clone(&state_ref);
+            async move { detect_all_spans(&st, &txt, enabled).await }
+        })
+        .await
+    };
+
+    let stats = match stats {
+        Ok(s) => s,
+        Err(WireError::Forbidden(msg)) => return (StatusCode::FORBIDDEN, msg).into_response(),
+        Err(WireError::UnsupportedEncoding(enc)) => {
+            return (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                format!("Unsupported Content-Encoding: {enc}"),
+            )
+                .into_response()
+        }
+        Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    };
+
+    let cat_vec: Vec<String> = stats.categories.into_iter().collect();
+    emit_event(&state, path, stats.hit_count, &cat_vec);
+
+    let outbound_bytes = match serde_json::to_vec(&json_body) {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+
+    let upstream_url = format!(
+        "{}{}",
+        state.config.anthropic_upstream_url.trim_end_matches('/'),
+        path
+    );
+    let mut req_builder = state
+        .http_client
+        .post(&upstream_url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .body(outbound_bytes);
+
+    for (name, value) in headers.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host"
+                | "content-length"
+                | "content-encoding"
+                | "accept-encoding"
+                | "content-type"
+                | "x-syki-session"
+                | "connection"
+                | "transfer-encoding"
+        ) {
+            continue;
+        }
+        if let Ok(r_name) = reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes()) {
+            if let Ok(r_val) = reqwest::header::HeaderValue::from_bytes(value.as_bytes()) {
+                req_builder = req_builder.header(r_name, r_val);
+            }
+        }
+    }
+
+    let upstream_resp = match req_builder.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return (StatusCode::BAD_GATEWAY, format!("Upstream error: {e}")).into_response()
+        }
+    };
+
+    let status = StatusCode::from_u16(upstream_resp.status().as_u16())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let resp_ct = upstream_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mut passthrough_headers = HeaderMap::new();
+    for (name, value) in upstream_resp.headers().iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "content-length" | "transfer-encoding" | "connection" | "content-encoding"
+        ) {
+            continue;
+        }
+        if let Ok(h_name) = HeaderName::from_bytes(name.as_str().as_bytes()) {
+            if let Ok(h_val) = HeaderValue::from_bytes(value.as_bytes()) {
+                passthrough_headers.insert(h_name, h_val);
+            }
+        }
+    }
+
+    if !status.is_success() {
+        let err_bytes = upstream_resp.bytes().await.unwrap_or_default();
+        return (status, passthrough_headers, err_bytes).into_response();
+    }
+
+    if resp_ct.contains("text/event-stream") {
+        let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
+        let state_bg = Arc::clone(&state);
+        let sess_bg = session_id.clone();
+        let mut byte_stream = upstream_resp.bytes_stream();
+
+        tokio::spawn(async move {
+            let mut rehydrator = SseRehydrator::new();
+            while let Some(item) = byte_stream.next().await {
+                let Ok(chunk) = item else {
+                    break;
+                };
+                let frames = {
+                    let mut vaults = state_bg.vaults.lock().await;
+                    let vault = vaults.get_or_create_mut(&sess_bg);
+                    rehydrator.push_bytes(&chunk, vault)
+                };
+                for f in frames {
+                    if tx.send(Ok(Bytes::from(f))).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            let tail_frames = {
+                let mut vaults = state_bg.vaults.lock().await;
+                let vault = vaults.get_or_create_mut(&sess_bg);
+                rehydrator.finish(vault)
+            };
+            for f in tail_frames {
+                if tx.send(Ok(Bytes::from(f))).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let body = axum::body::Body::from_stream(ReceiverStream::new(rx));
+        return (status, passthrough_headers, body).into_response();
+    }
+
+    let resp_bytes = match upstream_resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            return (StatusCode::BAD_GATEWAY, format!("Upstream read error: {e}")).into_response()
+        }
+    };
+
+    if let Ok(mut resp_json) = serde_json::from_slice::<Value>(&resp_bytes) {
+        {
+            let mut vaults = state.vaults.lock().await;
+            let vault = vaults.get_or_create_mut(&session_id);
+            rehydrate_inbound_response(&mut resp_json, vault);
+        }
+        if let Ok(rehydrated) = serde_json::to_vec(&resp_json) {
+            return (status, passthrough_headers, rehydrated).into_response();
+        }
+    }
+
+    (status, passthrough_headers, resp_bytes).into_response()
+}

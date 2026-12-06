@@ -1,0 +1,20 @@
+[package]
+name = "syki-gate-engines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+syki-filter-core.workspace = true
+syki-gate-core.workspace = true
+ort.workspace = true
+calamine.workspace = true
+zip.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+zip.workspace = true

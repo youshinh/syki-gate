@@ -1,0 +1,23 @@
+# syki-gate configuration example
+
+listen = "127.0.0.1:8787"
+anthropic_upstream_url = "https://api.anthropic.com"
+model_dir = "C:\\Users\\yoush\\Documents\\syki-lite\\tools\\pii\\hf_release"
+# ort_dll_path = "C:\\Users\\yoush\\Documents\\syki-gate\\target\\release\\onnxruntime.dll"
+# ort_expected_sha256 = "<sha256-of-onnxruntime.dll>"
+
+preset = "strict"
+allowed_roots = [
+  "C:\\Users\\yoush\\Documents\\syki-gate"
+]
+
+vault_max_sessions = 256
+vault_idle_ttl_secs = 1800
+cache_capacity = 1024
+worker_queue_capacity = 64
+max_text_bytes = 10485760
+max_xlsx_bytes = 20971520
+
+[[custom_dictionary]]
+term = "株式会社サンプル"
+category = "org"

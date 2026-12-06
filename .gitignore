@@ -1,0 +1,21 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+
+# Local runtime binaries, models, and personal configs
+*.dll
+*.onnx
+*.bin
+syki-gate.toml
+session.token
+
+# Logs and temporary files
+*.log
+.scratch/
+tmp/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

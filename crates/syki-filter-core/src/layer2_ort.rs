@@ -1,0 +1,476 @@
+use crate::{Category, DetectedSpan, FilterError, Layer};
+use ort::environment::Environment;
+use ort::session::Session;
+use ort::value::Tensor;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use tokenizers::Tokenizer;
+
+pub const DEFAULT_TAU: f32 = 0.50;
+pub const MAX_SEQ_LEN: usize = 512;
+pub const STRIDE: usize = 128;
+
+pub const ID2LABEL: [&str; 9] = [
+    "O", "B-ORG", "I-ORG", "B-PER", "I-PER", "B-LOC", "I-LOC", "B-ID", "I-ID",
+];
+
+pub const PER_HONORIFICS: [&str; 10] = [
+    "様", "さん", "氏", "殿", "先生", "部長", "課長", "社長", "くん", "ちゃん",
+];
+
+#[derive(Debug, Clone)]
+pub struct PiiEngineConfig {
+    pub model_path: PathBuf,
+    pub tokenizer_path: PathBuf,
+    pub manifest_path: Option<PathBuf>,
+    pub ort_lib_path: Option<PathBuf>,
+    pub intra_threads: usize,
+    pub inter_threads: usize,
+}
+
+impl PiiEngineConfig {
+    pub fn from_dir(dir: &Path, ort_lib_path: Option<PathBuf>) -> Self {
+        let manifest = dir.join("manifest.json");
+        Self {
+            model_path: dir.join("model_int8_full.onnx"),
+            tokenizer_path: dir.join("tokenizer.json"),
+            manifest_path: manifest.is_file().then_some(manifest),
+            ort_lib_path,
+            intra_threads: 4,
+            inter_threads: 1,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PiiManifest {
+    sha256: Option<String>,
+    tau: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Utf16Span {
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+    pub label: String,
+    pub score: f32,
+}
+
+pub struct PiiEngine {
+    session: Session,
+    tokenizer: Tokenizer,
+    tau: f32,
+    sha256: String,
+}
+
+impl PiiEngine {
+    pub fn load(config: &PiiEngineConfig) -> Result<Self, FilterError> {
+        let actual_sha = sha256_file(&config.model_path)?;
+        let mut tau = DEFAULT_TAU;
+
+        if let Some(ref mpath) = config.manifest_path {
+            let raw = fs::read_to_string(mpath)
+                .map_err(|e| FilterError::Manifest(format!("read {}: {e}", mpath.display())))?;
+            let manifest: PiiManifest = serde_json::from_str(&raw)
+                .map_err(|e| FilterError::Manifest(format!("parse {}: {e}", mpath.display())))?;
+            if let Some(expected) = manifest.sha256 {
+                if !expected.eq_ignore_ascii_case(&actual_sha) {
+                    return Err(FilterError::Sha256Mismatch {
+                        expected,
+                        actual: actual_sha,
+                    });
+                }
+            }
+            if let Some(t) = manifest.tau {
+                tau = t;
+            }
+        }
+
+        let env = init_ort_env(config.ort_lib_path.as_deref())?;
+
+        let tokenizer = Tokenizer::from_file(&config.tokenizer_path)
+            .map_err(|e| FilterError::Tokenizer(format!("{e}")))?;
+
+        let intra = config.intra_threads.clamp(1, 16);
+        let inter = config.inter_threads.clamp(1, 8);
+        let session = Session::builder(&env)
+            .map_err(|e| FilterError::Ort(format!("session builder: {e}")))?
+            .with_intra_threads(intra)
+            .map_err(|e| FilterError::Ort(format!("intra_threads: {e}")))?
+            .with_inter_threads(inter)
+            .map_err(|e| FilterError::Ort(format!("inter_threads: {e}")))?
+            .commit_from_file(&config.model_path)
+            .map_err(|e| FilterError::Ort(format!("commit_from_file: {e}")))?;
+
+        Ok(Self {
+            session,
+            tokenizer,
+            tau,
+            sha256: actual_sha,
+        })
+    }
+
+    pub fn model_sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub fn tau(&self) -> f32 {
+        self.tau
+    }
+
+    /// Extract Layer 2 spans using UTF-8 byte offsets.
+    pub fn extract_spans(&mut self, text: &str) -> Result<Vec<DetectedSpan>, FilterError> {
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let enc = self
+            .tokenizer
+            .encode(text, true)
+            .map_err(|e| FilterError::Tokenizer(format!("encode: {e}")))?;
+
+        let all_ids = enc.get_ids();
+        let all_mask = enc.get_attention_mask();
+        let all_offsets = enc.get_offsets();
+        let total_len = all_ids.len();
+
+        let mut token_probs: Vec<(usize, usize, Vec<f32>)> = Vec::new();
+
+        if total_len <= MAX_SEQ_LEN {
+            let logits = run_window_logits(&mut self.session, all_ids, all_mask)?;
+            for (i, &(s, e)) in all_offsets.iter().enumerate() {
+                if e > s {
+                    token_probs.push((s, e, softmax_slice(&logits[i])));
+                }
+            }
+        } else {
+            let step = MAX_SEQ_LEN.saturating_sub(STRIDE).max(1);
+            let mut span_acc: HashMap<(usize, usize), (Vec<f32>, f32)> = HashMap::new();
+            let mut ordered_keys: Vec<(usize, usize)> = Vec::new();
+
+            let mut start_idx = 0usize;
+            while start_idx < total_len {
+                let end_idx = (start_idx + MAX_SEQ_LEN).min(total_len);
+                let win_ids = &all_ids[start_idx..end_idx];
+                let win_mask = &all_mask[start_idx..end_idx];
+                let win_offsets = &all_offsets[start_idx..end_idx];
+                let logits = run_window_logits(&mut self.session, win_ids, win_mask)?;
+                let center = win_ids.len() as f32 / 2.0;
+
+                for (i, &(s, e)) in win_offsets.iter().enumerate() {
+                    if e <= s {
+                        continue;
+                    }
+                    let dist = (i as f32 - center).abs();
+                    let weight = (1.0 - dist / center.max(1.0)).max(0.1);
+                    let key = (s, e);
+                    if let Some((acc_l, acc_w)) = span_acc.get_mut(&key) {
+                        for (a, &b) in acc_l.iter_mut().zip(logits[i].iter()) {
+                            *a += b * weight;
+                        }
+                        *acc_w += weight;
+                    } else {
+                        ordered_keys.push(key);
+                        let weighted: Vec<f32> = logits[i].iter().map(|&v| v * weight).collect();
+                        span_acc.insert(key, (weighted, weight));
+                    }
+                }
+                if end_idx == total_len {
+                    break;
+                }
+                start_idx += step;
+            }
+
+            ordered_keys.sort_unstable();
+            for key in ordered_keys {
+                if let Some((acc_l, acc_w)) = span_acc.remove(&key) {
+                    let avg: Vec<f32> = acc_l.into_iter().map(|v| v / acc_w).collect();
+                    token_probs.push((key.0, key.1, softmax_slice(&avg)));
+                }
+            }
+        }
+
+        let mut raw_tags = Vec::with_capacity(token_probs.len());
+        let mut non_o_scores = Vec::with_capacity(token_probs.len());
+        for (_, _, probs) in &token_probs {
+            let s_non_o = 1.0 - probs[0];
+            non_o_scores.push(s_non_o);
+            if s_non_o < self.tau {
+                raw_tags.push("O".to_string());
+            } else {
+                let best_id = (1..ID2LABEL.len())
+                    .max_by(|&a, &b| {
+                        probs[a]
+                            .partial_cmp(&probs[b])
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .unwrap_or(0);
+                raw_tags.push(ID2LABEL[best_id].to_string());
+            }
+        }
+
+        let tags = repair_bio_sequence(&raw_tags);
+
+        struct RawSpan {
+            b_start: usize,
+            b_end: usize,
+            label: String,
+            min_score: f32,
+        }
+
+        let mut raw_spans: Vec<RawSpan> = Vec::new();
+        let mut cur: Option<RawSpan> = None;
+
+        for (idx, tag) in tags.iter().enumerate() {
+            let (s, e, _) = &token_probs[idx];
+            let score = non_o_scores[idx];
+            if tag == "O" {
+                if let Some(c) = cur.take() {
+                    raw_spans.push(c);
+                }
+                continue;
+            }
+            if let Some((prefix, label)) = tag.split_once('-') {
+                let start_new = prefix == "B"
+                    || cur.as_ref().map(|c| c.label != label).unwrap_or(true);
+                if start_new {
+                    if let Some(c) = cur.take() {
+                        raw_spans.push(c);
+                    }
+                    cur = Some(RawSpan {
+                        b_start: *s,
+                        b_end: *e,
+                        label: label.to_string(),
+                        min_score: score,
+                    });
+                } else if let Some(c) = cur.as_mut() {
+                    c.b_end = c.b_end.max(*e);
+                    c.min_score = c.min_score.min(score);
+                }
+            }
+        }
+        if let Some(c) = cur.take() {
+            raw_spans.push(c);
+        }
+
+        let mut out = Vec::with_capacity(raw_spans.len());
+        for sp in raw_spans {
+            let (ts, te) =
+                trim_span_edges_and_honorifics(text, sp.b_start, sp.b_end, &sp.label);
+            if te <= ts {
+                continue;
+            }
+            if !text.is_char_boundary(ts) {
+                return Err(FilterError::InvalidUtf8Boundary {
+                    offset: ts,
+                    len: text.len(),
+                });
+            }
+            if !text.is_char_boundary(te) {
+                return Err(FilterError::InvalidUtf8Boundary {
+                    offset: te,
+                    len: text.len(),
+                });
+            }
+            let cat = Category::from_label_str(&sp.label).unwrap_or(Category::Entity);
+            out.push(DetectedSpan {
+                start: ts,
+                end: te,
+                category: cat,
+                layer: Layer::Layer2,
+                irreversible: false,
+                priority: 0,
+                score: (sp.min_score * 10000.0).round() / 10000.0,
+            });
+        }
+
+        Ok(out)
+    }
+}
+
+fn init_ort_env(ort_lib_path: Option<&Path>) -> Result<Environment, FilterError> {
+    static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+    let res = ORT_ENV.get_or_init(|| {
+        if let Some(p) = ort_lib_path {
+            ort::init_from(p)
+                .map_err(|e| format!("init_from {}: {e}", p.display()))?
+                .build()
+                .map_err(|e| format!("env build: {e}"))
+        } else {
+            ort::init().build().map_err(|e| format!("env init: {e}"))
+        }
+    });
+    res.clone().map_err(FilterError::Ort)
+}
+
+pub fn sha256_file(path: &Path) -> Result<String, FilterError> {
+    let bytes =
+        fs::read(path).map_err(|e| FilterError::Io(format!("read {}: {e}", path.display())))?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn softmax_slice(logits: &[f32]) -> Vec<f32> {
+    let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut exps: Vec<f32> = logits.iter().map(|&v| (v - max_v).exp()).collect();
+    let sum: f32 = exps.iter().sum();
+    if sum > 0.0 {
+        for v in &mut exps {
+            *v /= sum;
+        }
+    }
+    exps
+}
+
+pub fn repair_bio_sequence(tags: &[String]) -> Vec<String> {
+    let mut repaired = Vec::with_capacity(tags.len());
+    let mut prev_label: Option<&str> = None;
+    for tag in tags {
+        if tag == "O" {
+            repaired.push("O".to_string());
+            prev_label = None;
+            continue;
+        }
+        if let Some((prefix, label)) = tag.split_once('-') {
+            if prefix == "I" && prev_label != Some(label) {
+                repaired.push(format!("B-{label}"));
+            } else {
+                repaired.push(tag.clone());
+            }
+            prev_label = Some(label);
+        } else {
+            repaired.push("O".to_string());
+            prev_label = None;
+        }
+    }
+    repaired
+}
+
+pub fn trim_span_edges_and_honorifics(
+    text: &str,
+    mut byte_start: usize,
+    mut byte_end: usize,
+    label: &str,
+) -> (usize, usize) {
+    if byte_end <= byte_start || byte_end > text.len() {
+        return (byte_start, byte_end);
+    }
+    if let Some(sub) = text.get(byte_start..byte_end) {
+        let ltrimmed = sub.trim_start_matches(|c: char| c.is_whitespace());
+        byte_start += sub.len() - ltrimmed.len();
+        let rtrimmed = ltrimmed.trim_end_matches(|c: char| c.is_whitespace());
+        byte_end = byte_start + rtrimmed.len();
+    }
+    if label == "PER" && byte_end > byte_start {
+        if let Some(mut sub) = text.get(byte_start..byte_end) {
+            loop {
+                let mut trimmed = false;
+                for h in PER_HONORIFICS {
+                    if sub.ends_with(h) && sub.len() > h.len() {
+                        byte_end -= h.len();
+                        sub = &sub[..sub.len() - h.len()];
+                        trimmed = true;
+                        break;
+                    }
+                }
+                if !trimmed {
+                    break;
+                }
+            }
+        }
+    }
+    (byte_start, byte_end)
+}
+
+fn run_window_logits(
+    session: &mut Session,
+    ids: &[u32],
+    mask: &[u32],
+) -> Result<Vec<Vec<f32>>, FilterError> {
+    let seq_len = ids.len();
+    let ids_i64: Vec<i64> = ids.iter().map(|&x| x as i64).collect();
+    let mask_i64: Vec<i64> = mask.iter().map(|&x| x as i64).collect();
+
+    let ids_tensor = Tensor::from_array(([1usize, seq_len], ids_i64))
+        .map_err(|e| FilterError::Ort(format!("input_ids tensor: {e}")))?;
+    let mask_tensor = Tensor::from_array(([1usize, seq_len], mask_i64))
+        .map_err(|e| FilterError::Ort(format!("attention_mask tensor: {e}")))?;
+
+    let outputs = session
+        .run(ort::inputs![
+            "input_ids" => ids_tensor,
+            "attention_mask" => mask_tensor,
+        ])
+        .map_err(|e| FilterError::Ort(format!("run: {e}")))?;
+
+    let (shape, data) = outputs["logits"]
+        .try_extract_tensor::<f32>()
+        .map_err(|e| FilterError::Ort(format!("extract logits: {e}")))?;
+
+    if shape.len() != 3
+        || shape[0] != 1
+        || shape[1] as usize != seq_len
+        || shape[2] as usize != ID2LABEL.len()
+    {
+        return Err(FilterError::Ort(format!(
+            "unexpected logits shape: {:?}",
+            shape
+        )));
+    }
+    let num_labels = ID2LABEL.len();
+    let mut rows = Vec::with_capacity(seq_len);
+    for t in 0..seq_len {
+        let base = t * num_labels;
+        rows.push(data[base..base + num_labels].to_vec());
+    }
+    Ok(rows)
+}
+
+/// Optional helper for JS/WebView boundary conversion (UTF-8 byte offset -> UTF-16 code unit offset).
+pub fn build_byte_to_utf16_map(text: &str) -> HashMap<usize, usize> {
+    let mut map = HashMap::with_capacity(text.len() + 1);
+    map.insert(0, 0);
+    let mut b = 0usize;
+    let mut u16_pos = 0usize;
+    for ch in text.chars() {
+        b += ch.len_utf8();
+        u16_pos += ch.len_utf16();
+        map.insert(b, u16_pos);
+    }
+    map
+}
+
+/// Optional helper converting UTF-8 `DetectedSpan`s into UTF-16 `Utf16Span`s.
+pub fn spans_to_utf16(text: &str, spans: &[DetectedSpan]) -> Result<Vec<Utf16Span>, FilterError> {
+    let map = build_byte_to_utf16_map(text);
+    let mut out = Vec::with_capacity(spans.len());
+    for sp in spans {
+        let u16_start = *map.get(&sp.start).ok_or(FilterError::InvalidUtf8Boundary {
+            offset: sp.start,
+            len: text.len(),
+        })?;
+        let u16_end = *map.get(&sp.end).ok_or(FilterError::InvalidUtf8Boundary {
+            offset: sp.end,
+            len: text.len(),
+        })?;
+        let slice = text.get(sp.start..sp.end).ok_or(FilterError::InvalidSpanRange {
+            start: sp.start,
+            end: sp.end,
+            len: text.len(),
+        })?;
+        out.push(Utf16Span {
+            start: u16_start,
+            end: u16_end,
+            text: slice.to_string(),
+            label: sp.category.token_prefix().to_string(),
+            score: sp.score,
+        });
+    }
+    Ok(out)
+}

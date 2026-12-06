@@ -1,0 +1,133 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use syki_filter_core::layer1_rules::DictEntry;
+use syki_filter_core::FilterPreset;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SykiGateConfig {
+    #[serde(default = "default_listen")]
+    pub listen: String,
+    #[serde(default = "default_anthropic_upstream")]
+    pub anthropic_upstream_url: String,
+    #[serde(default = "default_model_dir")]
+    pub model_dir: PathBuf,
+    #[serde(default)]
+    pub ort_dll_path: Option<PathBuf>,
+    #[serde(default = "default_ort_expected_sha256")]
+    pub ort_expected_sha256: Option<String>,
+    #[serde(default)]
+    pub allowed_roots: Vec<PathBuf>,
+    #[serde(default = "default_preset")]
+    pub preset: FilterPreset,
+    #[serde(default = "default_enable_layer2")]
+    pub enable_layer2: bool,
+    #[serde(default)]
+    pub custom_dictionary: Vec<DictEntry>,
+    #[serde(default = "default_vault_max_sessions")]
+    pub vault_max_sessions: usize,
+    #[serde(default = "default_vault_idle_ttl_secs")]
+    pub vault_idle_ttl_secs: u64,
+    #[serde(default = "default_cache_capacity")]
+    pub cache_capacity: usize,
+    #[serde(default = "default_worker_queue_capacity")]
+    pub worker_queue_capacity: usize,
+    #[serde(default = "default_max_text_bytes")]
+    pub max_text_bytes: u64,
+    #[serde(default = "default_max_xlsx_bytes")]
+    pub max_xlsx_bytes: u64,
+}
+
+fn default_listen() -> String {
+    "127.0.0.1:8787".to_string()
+}
+
+fn default_anthropic_upstream() -> String {
+    std::env::var("SYKI_ANTHROPIC_UPSTREAM_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://api.anthropic.com".to_string())
+}
+
+fn default_model_dir() -> PathBuf {
+    PathBuf::from(r"C:\Users\yoush\Documents\syki-lite\tools\pii\hf_release")
+}
+
+fn default_ort_expected_sha256() -> Option<String> {
+    Some("dec964ab1ee36cc9b0ae247d13b376627992fc57dec0454354017ab8fd84f1ea".to_string())
+}
+
+fn default_preset() -> FilterPreset {
+    FilterPreset::Strict
+}
+
+fn default_enable_layer2() -> bool {
+    true
+}
+
+fn default_vault_max_sessions() -> usize {
+    256
+}
+
+fn default_vault_idle_ttl_secs() -> u64 {
+    1800
+}
+
+fn default_cache_capacity() -> usize {
+    1024
+}
+
+fn default_worker_queue_capacity() -> usize {
+    64
+}
+
+fn default_max_text_bytes() -> u64 {
+    10 * 1024 * 1024
+}
+
+fn default_max_xlsx_bytes() -> u64 {
+    20 * 1024 * 1024
+}
+
+impl Default for SykiGateConfig {
+    fn default() -> Self {
+        Self {
+            listen: default_listen(),
+            anthropic_upstream_url: default_anthropic_upstream(),
+            model_dir: default_model_dir(),
+            ort_dll_path: None,
+            ort_expected_sha256: default_ort_expected_sha256(),
+            allowed_roots: Vec::new(),
+            preset: default_preset(),
+            enable_layer2: default_enable_layer2(),
+            custom_dictionary: Vec::new(),
+            vault_max_sessions: default_vault_max_sessions(),
+            vault_idle_ttl_secs: default_vault_idle_ttl_secs(),
+            cache_capacity: default_cache_capacity(),
+            worker_queue_capacity: default_worker_queue_capacity(),
+            max_text_bytes: default_max_text_bytes(),
+            max_xlsx_bytes: default_max_xlsx_bytes(),
+        }
+    }
+}
+
+impl SykiGateConfig {
+    pub fn load_or_default(path: Option<&Path>) -> Result<Self, String> {
+        let resolved = match path {
+            Some(p) => p.to_path_buf(),
+            None => {
+                let auto = Path::new("syki-gate.toml");
+                if auto.is_file() {
+                    eprintln!("[syki-gate] Auto-loaded config: {}", auto.display());
+                    auto.to_path_buf()
+                } else {
+                    return Ok(Self::default());
+                }
+            }
+        };
+        let raw = fs::read_to_string(&resolved)
+            .map_err(|e| format!("Failed to read config {}: {e}", resolved.display()))?;
+        toml::from_str(&raw)
+            .map_err(|e| format!("Failed to parse config {}: {e}", resolved.display()))
+    }
+}

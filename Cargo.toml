@@ -1,0 +1,61 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/syki-filter-core",
+    "crates/syki-gate-core",
+    "crates/syki-gate-engines",
+    "crates/syki-gate-wire",
+    "crates/syki-gate-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+syki-filter-core = { path = "crates/syki-filter-core" }
+syki-gate-core = { path = "crates/syki-gate-core" }
+syki-gate-engines = { path = "crates/syki-gate-engines" }
+syki-gate-wire = { path = "crates/syki-gate-wire" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+sha2 = "0.10"
+regex = "1"
+blake3 = "1.5"
+zeroize = { version = "1.8", features = ["derive"] }
+uuid = { version = "1", features = ["v4"] }
+ort = { version = "2.0.0-rc.10", default-features = false, features = ["load-dynamic"] }
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+toml = "0.8"
+ureq = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+bytes = "1"
+flate2 = "1"
+futures-util = "0.3"
+zip = "2"
+calamine = "0.39"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+getrandom = "0.2"
+tempfile = "3"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"

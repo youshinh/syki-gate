@@ -1,0 +1,64 @@
+use syki_filter_core::layer2_ort::{PiiEngine, PiiEngineConfig};
+use syki_filter_core::DetectedSpan;
+use syki_gate_core::GateError;
+use tokio::sync::{mpsc, oneshot};
+
+struct WorkerRequest {
+    text: String,
+    reply_tx: oneshot::Sender<Result<Vec<DetectedSpan>, GateError>>,
+}
+
+/// Non-blocking handle to the dedicated synchronous ONNX Runtime worker thread.
+/// Ensures `ort::Session::run` never executes on a `tokio` worker thread.
+#[derive(Clone)]
+pub struct PiiWorkerHandle {
+    tx: mpsc::Sender<WorkerRequest>,
+}
+
+impl PiiWorkerHandle {
+    /// Spawn a dedicated OS thread owning a single `PiiEngine` (`ort::Session`).
+    /// Fails closed if the model/tokenizer/manifest cannot be loaded or fails SHA-256 verification.
+    pub fn spawn(config: PiiEngineConfig, queue_capacity: usize) -> Result<Self, GateError> {
+        let cap = queue_capacity.max(1);
+        let (tx, mut rx) = mpsc::channel::<WorkerRequest>(cap);
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), GateError>>(1);
+
+        std::thread::Builder::new()
+            .name("syki-ort-worker".to_string())
+            .spawn(move || {
+                let mut engine = match PiiEngine::load(&config) {
+                    Ok(e) => {
+                        let _ = init_tx.send(Ok(()));
+                        e
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(GateError::Filter(err)));
+                        return;
+                    }
+                };
+
+                while let Some(req) = rx.blocking_recv() {
+                    let res = engine.extract_spans(&req.text).map_err(GateError::Filter);
+                    let _ = req.reply_tx.send(res);
+                }
+            })
+            .map_err(|e| GateError::Worker(format!("spawn worker thread: {e}")))?;
+
+        init_rx
+            .recv()
+            .map_err(|e| GateError::Worker(format!("worker init channel closed: {e}")))??;
+
+        Ok(Self { tx })
+    }
+
+    pub async fn extract_spans(&self, text: String) -> Result<Vec<DetectedSpan>, GateError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WorkerRequest { text, reply_tx })
+            .await
+            .map_err(|_| GateError::Worker("ONNX worker channel closed".to_string()))?;
+        reply_rx
+            .await
+            .map_err(|_| GateError::Worker("ONNX worker dropped reply".to_string()))?
+    }
+}

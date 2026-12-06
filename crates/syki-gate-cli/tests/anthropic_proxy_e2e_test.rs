@@ -1,0 +1,597 @@
+use axum::body::{Body, Bytes};
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::post;
+use axum::Router;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use syki_filter_core::layer1_rules::DictEntry;
+use syki_filter_core::{Category, FilterPreset};
+use syki_gate_cli::config::SykiGateConfig;
+use syki_gate_cli::server::{build_router, AppState};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+
+#[derive(Default)]
+struct MockUpstreamState {
+    recorded: Mutex<Vec<RecordedReq>>,
+    next_mode: Mutex<MockResponseMode>,
+}
+
+#[derive(Clone)]
+#[allow(dead_code)]
+struct RecordedReq {
+    path: String,
+    headers: HashMap<String, String>,
+    raw_body: String,
+    json_body: Value,
+}
+
+#[derive(Clone)]
+enum MockResponseMode {
+    EchoJson,
+    StreamOneByte(Vec<u8>),
+    ErrorStatus(u16, String, Option<(String, String)>),
+}
+
+impl Default for MockResponseMode {
+    fn default() -> Self {
+        Self::EchoJson
+    }
+}
+
+async fn mock_upstream_handler(
+    State(st): State<Arc<MockUpstreamState>>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    let mut hdr_map = HashMap::new();
+    for (k, v) in headers.iter() {
+        if let Ok(vs) = v.to_str() {
+            hdr_map.insert(k.as_str().to_ascii_lowercase(), vs.to_string());
+        }
+    }
+    let raw_body = String::from_utf8_lossy(&body).to_string();
+    let json_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    st.recorded.lock().unwrap().push(RecordedReq {
+        path: uri.path().to_string(),
+        headers: hdr_map,
+        raw_body,
+        json_body: json_body.clone(),
+    });
+
+    let mode = st.next_mode.lock().unwrap().clone();
+    match mode {
+        MockResponseMode::EchoJson => {
+            if uri.path().ends_with("/count_tokens") {
+                return (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    json!({"input_tokens": 42}).to_string(),
+                )
+                    .into_response();
+            }
+            let resp = json!({
+                "id": "msg_mock",
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "thinking",
+                        "thinking": "internal [[ORG_A]] must stay",
+                        "signature": "sig_raw_[[ORG_A]]"
+                    },
+                    {
+                        "type": "text",
+                        "text": "了解: [[ORG_A]] の件"
+                    },
+                    {
+                        "type": "unknown_resp_block",
+                        "extra": 123
+                    }
+                ],
+                "unknown_top": "keep_me"
+            });
+            (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                resp.to_string(),
+            )
+                .into_response()
+        }
+        MockResponseMode::StreamOneByte(bytes) => {
+            let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(1024);
+            tokio::spawn(async move {
+                // Send 1 byte per chunk to stress UTF-8 & SSE boundary rehydration
+                for b in bytes {
+                    if tx.send(Ok(Bytes::from(vec![b]))).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let stream = ReceiverStream::new(rx);
+            (
+                StatusCode::OK,
+                [("content-type", "text/event-stream; charset=utf-8")],
+                Body::from_stream(stream),
+            )
+                .into_response()
+        }
+        MockResponseMode::ErrorStatus(code, body_str, extra_hdr) => {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut resp_hdrs = HeaderMap::new();
+            resp_hdrs.insert("content-type", "application/json".parse().unwrap());
+            if let Some((hk, hv)) = extra_hdr {
+                if let (Ok(hn), Ok(hval)) = (
+                    axum::http::HeaderName::from_bytes(hk.as_bytes()),
+                    axum::http::HeaderValue::from_str(&hv),
+                ) {
+                    resp_hdrs.insert(hn, hval);
+                }
+            }
+            (status, resp_hdrs, body_str).into_response()
+        }
+    }
+}
+
+async fn spawn_mock_upstream() -> (String, Arc<MockUpstreamState>, tokio::task::JoinHandle<()>) {
+    let st = Arc::new(MockUpstreamState::default());
+    let app = Router::new()
+        .route("/v1/messages", post(mock_upstream_handler))
+        .route("/v1/messages/count_tokens", post(mock_upstream_handler))
+        .with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let h = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://127.0.0.1:{port}"), st, h)
+}
+
+async fn spawn_proxy_server(
+    upstream_url: String,
+    dict: Vec<DictEntry>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let cfg = SykiGateConfig {
+        preset: FilterPreset::Strict,
+        enable_layer2: false,
+        anthropic_upstream_url: upstream_url,
+        custom_dictionary: dict,
+        ..Default::default()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = AppState::new(cfg, port, "proxy-tok".to_string(), None);
+    let app = build_router(state);
+    let h = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://127.0.0.1:{port}"), h)
+}
+
+#[tokio::test]
+async fn test_1_2_6_8_unknown_thinking_tool_use_and_nonstream_errors() {
+    let (up_url, up_st, up_h) = spawn_mock_upstream().await;
+    let dict = vec![
+        DictEntry {
+            term: "株式会社アルファ".into(),
+            category: Category::Org,
+        },
+        DictEntry {
+            term: "秘密プロジェクト".into(),
+            category: Category::Project,
+        },
+    ];
+    let (proxy_url, proxy_h) = spawn_proxy_server(up_url, dict).await;
+    let client = reqwest::Client::new();
+
+    // Test 1 & 2 & 6 & 8(stream:false): unknown fields/blocks, beta header, thinking/signature invariance, tool_use.input remasking
+    let req_body = json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 100,
+        "stream": false,
+        "unknown_top_field": { "z": 1, "a": 2 },
+        "system": [
+            { "type": "text", "text": "システム: 株式会社アルファ", "cache_control": { "type": "ephemeral" } },
+            { "type": "unknown_sys_block", "raw": "keep" }
+        ],
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "thinking",
+                        "thinking": "株式会社アルファはそのまま",
+                        "signature": "sig_株式会社アルファ"
+                    },
+                    {
+                        "type": "redacted_thinking",
+                        "data": "opaque_株式会社アルファ"
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "t1",
+                        "name": "Edit",
+                        "input": {
+                            "old_string": "秘密プロジェクトの詳細",
+                            "nested": ["株式会社アルファ"]
+                        }
+                    },
+                    {
+                        "type": "unknown_msg_block",
+                        "payload": "untouched"
+                    }
+                ]
+            }
+        ]
+    });
+
+    let resp = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("x-api-key", "sk-ant-dummy")
+        .header("anthropic-version", "2023-06-01")
+        .header("anthropic-beta", "interleaved-thinking-2025-05-14")
+        .header("X-Syki-Session", "sess-e2e-1")
+        .json(&req_body)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 200);
+    let resp_json: Value = resp.json().await.unwrap();
+
+    // Check recorded upstream request
+    let rec = up_st.recorded.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        rec.headers.get("anthropic-beta").map(|s| s.as_str()),
+        Some("interleaved-thinking-2025-05-14")
+    );
+    assert_eq!(
+        rec.headers.get("accept-encoding").map(|s| s.as_str()),
+        Some("identity")
+    );
+    assert!(!rec.headers.contains_key("x-syki-session"));
+    assert_eq!(rec.json_body["unknown_top_field"], json!({ "z": 1, "a": 2 }));
+    assert_eq!(rec.json_body["system"][1]["type"], "unknown_sys_block");
+    assert_eq!(rec.json_body["system"][0]["text"], "システム: [[ORG_A]]");
+    // thinking / redacted_thinking / signature untouched outbound
+    assert_eq!(
+        rec.json_body["messages"][0]["content"][0]["thinking"],
+        "株式会社アルファはそのまま"
+    );
+    assert_eq!(
+        rec.json_body["messages"][0]["content"][0]["signature"],
+        "sig_株式会社アルファ"
+    );
+    assert_eq!(
+        rec.json_body["messages"][0]["content"][1]["data"],
+        "opaque_株式会社アルファ"
+    );
+    // tool_use.input remasked outbound
+    assert_eq!(
+        rec.json_body["messages"][0]["content"][2]["input"]["old_string"],
+        "[[PRJ_A]]の詳細"
+    );
+    assert_eq!(
+        rec.json_body["messages"][0]["content"][2]["input"]["nested"][0],
+        "[[ORG_A]]"
+    );
+    assert_eq!(
+        rec.json_body["messages"][0]["content"][3]["type"],
+        "unknown_msg_block"
+    );
+
+    // Check inbound non-streaming rehydration & thinking invariance
+    assert_eq!(
+        resp_json["content"][0]["thinking"],
+        "internal [[ORG_A]] must stay"
+    );
+    assert_eq!(resp_json["content"][0]["signature"], "sig_raw_[[ORG_A]]");
+    assert_eq!(resp_json["content"][1]["text"], "了解: 株式会社アルファ の件");
+    assert_eq!(resp_json["content"][2]["type"], "unknown_resp_block");
+    assert_eq!(resp_json["unknown_top"], "keep_me");
+
+    // Test 8: 429 & 400 error passthrough
+    *up_st.next_mode.lock().unwrap() = MockResponseMode::ErrorStatus(
+        429,
+        r#"{"error":{"type":"rate_limit_error"}}"#.to_string(),
+        Some(("retry-after".to_string(), "5".to_string())),
+    );
+    let r429 = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .json(&json!({"messages":[]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r429.status(), 429);
+    assert_eq!(r429.headers().get("retry-after").unwrap(), "5");
+    assert!(r429.text().await.unwrap().contains("rate_limit_error"));
+
+    *up_st.next_mode.lock().unwrap() = MockResponseMode::ErrorStatus(
+        400,
+        r#"{"error":{"type":"invalid_request_error"}}"#.to_string(),
+        None,
+    );
+    let r400 = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .json(&json!({"messages":[]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r400.status(), 400);
+    assert!(r400.text().await.unwrap().contains("invalid_request_error"));
+
+    proxy_h.abort();
+    up_h.abort();
+}
+
+#[tokio::test]
+async fn test_3_4_sse_1byte_multiblock_and_edit_json_escape() {
+    let (up_url, up_st, up_h) = spawn_mock_upstream().await;
+    let win_old = "C:\\Users\\dev\\secret\n\"line\"\tcol";
+    let dict = vec![
+        DictEntry {
+            term: "株式会社テスト".into(),
+            category: Category::Org,
+        },
+        DictEntry {
+            term: win_old.into(),
+            category: Category::Project,
+        },
+    ];
+    let (proxy_url, proxy_h) = spawn_proxy_server(up_url, dict).await;
+    let client = reqwest::Client::new();
+
+    // Prepare 1-byte chunked SSE response with interleaved blocks & content_block_stop flush
+    let sse_payload = [
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Edit\",\"input\":{}}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"keep [[ORG_A]]\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"連絡: [[ORG_\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"old_string\\\":\\\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"A]]あいう\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"[[PRJ_\"}}\n\n",
+        r#"event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"A]]\"}"}}
+
+"#,
+        // Unclosed `[[` right before content_block_stop on index 1 -> must force-flush before stop!
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"末尾[[\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    ]
+    .join("");
+    *up_st.next_mode.lock().unwrap() = MockResponseMode::StreamOneByte(sse_payload.into_bytes());
+
+    let req_body = json!({
+        "model": "claude-sonnet-4-5",
+        "stream": true,
+        "messages": [
+            { "role": "user", "content": format!("株式会社テスト と {win_old}") }
+        ]
+    });
+
+    let resp = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("X-Syki-Session", "sess-sse-1byte")
+        .json(&req_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let mut full_sse = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        full_sse.extend_from_slice(&chunk.unwrap());
+    }
+    let out_str = String::from_utf8(full_sse).unwrap();
+
+    let mut idx0 = String::new();
+    let mut idx1 = String::new();
+    let mut idx2 = String::new();
+    let mut stop1_pos = None;
+    let mut flush_pos = None;
+
+    for (pos, frame) in out_str.split("\n\n").enumerate() {
+        if let Some(data) = frame.lines().find_map(|l| l.strip_prefix("data:")) {
+            if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
+                if v["type"] == "content_block_delta" {
+                    match v["index"].as_u64() {
+                        Some(0) => idx0.push_str(v["delta"]["thinking"].as_str().unwrap_or("")),
+                        Some(1) => {
+                            let t = v["delta"]["text"].as_str().unwrap_or("");
+                            if t == "[[" {
+                                flush_pos = Some(pos);
+                            }
+                            idx1.push_str(t);
+                        }
+                        Some(2) => idx2.push_str(v["delta"]["partial_json"].as_str().unwrap_or("")),
+                        _ => {}
+                    }
+                } else if v["type"] == "content_block_stop" && v["index"] == 1 {
+                    stop1_pos = Some(pos);
+                }
+            }
+        }
+    }
+
+    assert_eq!(idx0, "keep [[ORG_A]]");
+    assert_eq!(idx1, "連絡: 株式会社テストあいう末尾[[");
+    assert!(flush_pos.unwrap() < stop1_pos.unwrap(), "tail_buf must flush before content_block_stop");
+
+    let parsed_tool: Value = serde_json::from_str(&idx2).unwrap_or_else(|e| panic!("valid JSON failed ({e}): idx2={idx2:?}"));
+    assert_eq!(parsed_tool["old_string"].as_str().unwrap(), win_old);
+
+    proxy_h.abort();
+    up_h.abort();
+}
+
+#[tokio::test]
+async fn test_5_prompt_cache_stability_and_count_tokens_non_polluting() {
+    let (up_url, up_st, up_h) = spawn_mock_upstream().await;
+    let dict = vec![
+        DictEntry { term: "株式会社アルファ".into(), category: Category::Org },
+        DictEntry { term: "株式会社ベータ".into(), category: Category::Org },
+        DictEntry { term: "株式会社ガンマ".into(), category: Category::Org },
+    ];
+    let (proxy_url, proxy_h) = spawn_proxy_server(up_url, dict).await;
+    let client = reqwest::Client::new();
+
+    // Turn 1: registers 株式会社アルファ -> [[ORG_A]]
+    let turn1_msg = json!({ "role": "user", "content": "株式会社アルファについて" });
+    let r1 = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("X-Syki-Session", "sess-cache")
+        .json(&json!({ "model": "claude-sonnet-4-5", "messages": [turn1_msg] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+
+    // count_tokens with unseen 株式会社ベータ: must mask outbound without polluting Vault counter!
+    let rc = client
+        .post(format!("{proxy_url}/v1/messages/count_tokens"))
+        .header("X-Syki-Session", "sess-cache")
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [{ "role": "user", "content": "株式会社アルファと株式会社ベータ" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rc.status(), 200);
+
+    // Turn 2: past message + new 株式会社ガンマ -> 株式会社ガンマ must get [[ORG_B]] (not [[ORG_C]])
+    let r2 = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("X-Syki-Session", "sess-cache")
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [
+                turn1_msg,
+                { "role": "user", "content": "株式会社ガンマについて" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+
+    let recs = up_st.recorded.lock().unwrap();
+    assert_eq!(recs.len(), 3);
+    // count_tokens received no raw PII
+    assert!(!recs[1].raw_body.contains("株式会社アルファ"));
+    assert!(!recs[1].raw_body.contains("株式会社ベータ"));
+    assert_eq!(
+        recs[1].json_body["messages"][0]["content"],
+        "[[ORG_A]]と[[ORG_B]]"
+    );
+    // Turn 1 & Turn 2 past message byte-exact stability
+    let t1_m0 = serde_json::to_string(&recs[0].json_body["messages"][0]).unwrap();
+    let t2_m0 = serde_json::to_string(&recs[2].json_body["messages"][0]).unwrap();
+    assert_eq!(t1_m0, t2_m0);
+    // Turn 2 new org got [[ORG_B]] because count_tokens did not pollute Vault
+    assert_eq!(
+        recs[2].json_body["messages"][1]["content"],
+        "[[ORG_B]]について"
+    );
+
+    proxy_h.abort();
+    up_h.abort();
+}
+
+#[tokio::test]
+async fn test_7_fail_closed_binary_encoding_and_gzip() {
+    let (up_url, up_st, up_h) = spawn_mock_upstream().await;
+    let dict = vec![DictEntry {
+        term: "株式会社秘密".into(),
+        category: Category::Org,
+    }];
+    let (proxy_url, proxy_h) = spawn_proxy_server(up_url, dict).await;
+    let client = reqwest::Client::new();
+
+    // Base64 image -> 403
+    let r_img = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .json(&json!({
+            "messages": [{
+                "role": "user",
+                "content": [{ "type": "image", "source": { "type": "base64", "data": "AAAA" } }]
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_img.status(), 403);
+
+    // Base64 document (PDF) -> 403
+    let r_doc = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .json(&json!({
+            "messages": [{
+                "role": "user",
+                "content": [{ "type": "document", "source": { "type": "base64", "data": "JVBERi0=" } }]
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_doc.status(), 403);
+
+    // multipart/form-data -> 403
+    let r_mp = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("content-type", "multipart/form-data; boundary=---abc")
+        .body("-----abc--")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mp.status(), 403);
+
+    // Unsupported Content-Encoding: br -> 415
+    let r_br = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("content-encoding", "br")
+        .body("not-br")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_br.status(), 415);
+
+    // Content-Encoding: gzip -> decompressed, inspected, and masked
+    let plain = serde_json::to_vec(&json!({
+        "messages": [{ "role": "user", "content": "株式会社秘密の件" }]
+    }))
+    .unwrap();
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&plain).unwrap();
+    let gz_bytes = enc.finish().unwrap();
+
+    let r_gz = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("content-type", "application/json")
+        .header("content-encoding", "gzip")
+        .body(gz_bytes)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_gz.status(), 200);
+
+    let recs = up_st.recorded.lock().unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].json_body["messages"][0]["content"], "[[ORG_A]]の件");
+
+    proxy_h.abort();
+    up_h.abort();
+}

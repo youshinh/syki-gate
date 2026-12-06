@@ -1,0 +1,14 @@
+[package]
+name = "syki-gate-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+syki-filter-core.workspace = true
+syki-gate-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true
+flate2.workspace = true
+thiserror.workspace = true
