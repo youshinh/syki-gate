@@ -3,7 +3,7 @@ use regex::Regex;
 use serde_json::Value;
 use std::sync::OnceLock;
 
-pub const SECRET_WORDS: [&str; 7] = [
+pub const SECRET_WORDS: [&str; 11] = [
     "apikey",
     "api_key",
     "api-key",
@@ -11,6 +11,10 @@ pub const SECRET_WORDS: [&str; 7] = [
     "secret",
     "password",
     "passwd",
+    "authorization",
+    "private_key",
+    "access_key",
+    "credential",
 ];
 
 pub const SECRET_QUERY_PARAMS: [&str; 5] = ["key", "sig", "signature", "auth", "authorization"];
@@ -54,13 +58,36 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-pub fn strip_userinfo(s: &str) -> String {
+const SUPPORTED_SCHEMES: &[&str] = &[
+    "https://",
+    "http://",
+    "ftps://",
+    "ftp://",
+    "postgresql://",
+    "postgres://",
+    "mysql://",
+    "rediss://",
+    "redis://",
+    "mongodb+srv://",
+    "mongodb://",
+    "amqps://",
+    "amqp://",
+    "wss://",
+    "ws://",
+];
+
+fn scheme_prefix_len(s: &str) -> Option<usize> {
     let lower = s.to_ascii_lowercase();
-    let scheme_end = if lower.starts_with("https://") {
-        8
-    } else if lower.starts_with("http://") {
-        7
-    } else {
+    for &scheme in SUPPORTED_SCHEMES {
+        if lower.starts_with(scheme) {
+            return Some(scheme.len());
+        }
+    }
+    None
+}
+
+pub fn strip_userinfo(s: &str) -> String {
+    let Some(scheme_end) = scheme_prefix_len(s) else {
         return s.to_string();
     };
     let rest = &s[scheme_end..];
@@ -75,8 +102,7 @@ pub fn strip_userinfo(s: &str) -> String {
 }
 
 pub fn redact_query_secrets(s: &str, repl: &str) -> String {
-    let lower = s.to_ascii_lowercase();
-    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+    if scheme_prefix_len(s).is_none() {
         return s.to_string();
     }
     let Some(q) = s.find('?') else {
@@ -155,14 +181,19 @@ pub fn detect_layer0_spans(text: &str) -> Vec<DetectedSpan> {
 
 fn url_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"(?i)https?://[^\s<>"'`\)\]}]+"#).unwrap())
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:https?|ftps?|postgres(?:ql)?|mysql|rediss?|mongodb(?:\+srv)?|amqps?|wss?)://[^\s<>"'`\)\]}]+"#,
+        )
+        .unwrap()
+    })
 }
 
 fn kv_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?:^|[\s,{(\["'])([A-Za-z0-9_.-]*(?:apikey|api_key|api-key|secret|password|passwd|token)[A-Za-z0-9_.-]*)(?:["'])?\s*[:=]\s*(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s,;}\]"'\r\n]{6,}))"#,
+            r#"(?i)(?:^|[\s,{(\["'])([A-Za-z0-9_.-]*(?:apikey|api_key|api-key|secret|password|passwd|token|authorization|private_key|access_key|credential)[A-Za-z0-9_.-]*)(?:["'])?\s*[:=]\s*(?:"((?:[^"\\\r\n]|\\.){4,})"|'((?:[^'\\\r\n]|\\.){4,})'|((?:Bearer|Basic|Token)[ \t]+[^\s,;}\]"'\r\n]{4,})|([^\s,;}\]"'\r\n]{6,}))"#,
         )
         .unwrap()
     })
@@ -172,10 +203,8 @@ fn detect_url_secret_spans(text: &str, out: &mut Vec<DetectedSpan>) {
     for m in url_regex().find_iter(text) {
         let url_start = m.start();
         let url = m.as_str();
-        let scheme_end = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
-            8
-        } else {
-            7
+        let Some(scheme_end) = scheme_prefix_len(url) else {
+            continue;
         };
         let rest = &url[scheme_end..];
         let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -228,7 +257,11 @@ fn detect_kv_secret_spans(text: &str, out: &mut Vec<DetectedSpan>) {
         if !is_secret_key(key_m.as_str()) {
             continue;
         }
-        let val_m = caps.get(2).or_else(|| caps.get(3)).or_else(|| caps.get(4));
+        let val_m = caps
+            .get(2)
+            .or_else(|| caps.get(3))
+            .or_else(|| caps.get(4))
+            .or_else(|| caps.get(5));
         if let Some(vm) = val_m {
             let v = vm.as_str();
             // Skip obvious placeholder or boolean/numeric settings

@@ -2,6 +2,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use zip::ZipArchive;
 
 pub const ORT_RUNTIME_URL: &str =
@@ -9,17 +10,52 @@ pub const ORT_RUNTIME_URL: &str =
 pub const ORT_NUGET_URL: &str =
     "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.23.2/microsoft.ml.onnxruntime.1.23.2.nupkg";
 
+pub const EXPECTED_ORT_NUGET_SHA256: &str =
+    "25fe172f7fcdf34f2b5b02c8b997f6b88abc282956849d4af4335af23d0c4e4a";
+pub const EXPECTED_ORT_DLL_SHA256: &str =
+    "dec964ab1ee36cc9b0ae247d13b376627992fc57dec0454354017ab8fd84f1ea";
+pub const EXPECTED_ORT_PROVIDERS_DLL_SHA256: &str =
+    "a2b3a50956aa75a9879c8472bc7df4f7a8072bcd2db19a1b7d988e7688f293ef";
+
+const MAX_ORT_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+
 fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let resp = ureq::get(url)
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .build();
+    let resp = agent
+        .get(url)
         .set("User-Agent", "syki-gate-fetch-ort/0.1")
         .call()
         .map_err(|e| format!("HTTP GET {url} failed: {e}"))?;
-    let mut reader = resp.into_reader();
+    let mut reader = resp.into_reader().take(MAX_ORT_ARCHIVE_BYTES + 1);
     let mut buf = Vec::new();
     reader
         .read_to_end(&mut buf)
         .map_err(|e| format!("Read stream failed: {e}"))?;
+    if buf.len() as u64 > MAX_ORT_ARCHIVE_BYTES {
+        return Err(format!(
+            "Downloaded archive exceeds maximum allowed size ({MAX_ORT_ARCHIVE_BYTES} bytes)"
+        ));
+    }
     Ok(buf)
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+pub fn expected_dll_sha256(fname: &str) -> Option<&'static str> {
+    if fname.eq_ignore_ascii_case("onnxruntime.dll") {
+        Some(EXPECTED_ORT_DLL_SHA256)
+    } else if fname.eq_ignore_ascii_case("onnxruntime_providers_shared.dll") {
+        Some(EXPECTED_ORT_PROVIDERS_DLL_SHA256)
+    } else {
+        None
+    }
 }
 
 pub fn run_fetch_ort(dest_dir: Option<PathBuf>) -> Result<PathBuf, String> {
@@ -42,19 +78,23 @@ pub fn run_fetch_ort(dest_dir: Option<PathBuf>) -> Result<PathBuf, String> {
         Ok(b) => (b, false),
         Err(e) => {
             eprintln!("[fetch-ort] Primary URL unavailable ({e}); falling back to official NuGet {ORT_NUGET_URL} ...");
-            (download_bytes(ORT_NUGET_URL)?, true)
+            let bytes = download_bytes(ORT_NUGET_URL)?;
+            let actual_pkg_sha = sha256_hex(&bytes);
+            if !actual_pkg_sha.eq_ignore_ascii_case(EXPECTED_ORT_NUGET_SHA256) {
+                return Err(format!(
+                    "NuGet archive SHA-256 mismatch (Fail-Closed): expected {EXPECTED_ORT_NUGET_SHA256}, actual {actual_pkg_sha}"
+                ));
+            }
+            (bytes, true)
         }
     };
 
-    let mut zip_hasher = Sha256::new();
-    zip_hasher.update(&zip_bytes);
-    let zip_sha = format!("{:x}", zip_hasher.finalize());
+    let zip_sha = sha256_hex(&zip_bytes);
     eprintln!("[fetch-ort] Downloaded {} bytes (Archive SHA-256: {zip_sha})", zip_bytes.len());
 
     let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
         .map_err(|e| format!("Invalid ZIP archive: {e}"))?;
 
-    let wanted = ["onnxruntime.dll", "onnxruntime_providers_shared.dll"];
     let mut main_dll_path: Option<PathBuf> = None;
 
     for i in 0..archive.len() {
@@ -71,17 +111,22 @@ pub fn run_fetch_ort(dest_dir: Option<PathBuf>) -> Result<PathBuf, String> {
         let Some(fname) = rel_path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()) else {
             continue;
         };
-        if !wanted.iter().any(|&w| w.eq_ignore_ascii_case(&fname)) {
+        let Some(expected_sha) = expected_dll_sha256(&fname) else {
             continue;
-        }
+        };
+
         let mut buf = Vec::new();
         entry
+            .take(MAX_ORT_ARCHIVE_BYTES)
             .read_to_end(&mut buf)
             .map_err(|e| format!("Read {fname} from ZIP failed: {e}"))?;
 
-        let mut hasher = Sha256::new();
-        hasher.update(&buf);
-        let dll_sha = format!("{:x}", hasher.finalize());
+        let dll_sha = sha256_hex(&buf);
+        if !dll_sha.eq_ignore_ascii_case(expected_sha) {
+            return Err(format!(
+                "{fname} SHA-256 mismatch (Fail-Closed): expected {expected_sha}, actual {dll_sha}"
+            ));
+        }
 
         let dest = target_dir.join(&fname);
         let tmp = target_dir.join(format!(".{fname}.tmp"));
@@ -91,15 +136,18 @@ pub fn run_fetch_ort(dest_dir: Option<PathBuf>) -> Result<PathBuf, String> {
             f.sync_all().map_err(|e| format!("sync {}: {e}", tmp.display()))?;
         }
         let _ = fs::remove_file(&dest);
-        fs::rename(&tmp, &dest).map_err(|e| format!("rename {}: {e}", dest.display()))?;
+        if let Err(e) = fs::rename(&tmp, &dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("rename {}: {e}", dest.display()));
+        }
 
-        eprintln!("[fetch-ort] Installed {} (SHA-256: {dll_sha})", dest.display());
+        eprintln!("[fetch-ort] Verified & installed {} (SHA-256: {dll_sha})", dest.display());
         if fname.eq_ignore_ascii_case("onnxruntime.dll") {
             main_dll_path = Some(dest);
         }
     }
 
-    main_dll_path.ok_or_else(|| "onnxruntime.dll not found in downloaded ZIP".to_string())
+    main_dll_path.ok_or_else(|| "onnxruntime.dll not found in downloaded archive".to_string())
 }
 
 pub fn resolve_ort_dll(configured: Option<&Path>) -> Option<PathBuf> {

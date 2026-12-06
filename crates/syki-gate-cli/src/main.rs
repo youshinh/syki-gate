@@ -84,6 +84,15 @@ fn main() {
                 }
             };
 
+            if cfg.routing.enabled
+                && cfg.routing.offload_target == config::OffloadTarget::LocalOpenAi
+            {
+                if let Err(e) = cfg.routing.effective_local_openai_url() {
+                    eprintln!("[syki-gate serve] Routing config error (Fail-Closed): {e}");
+                    std::process::exit(1);
+                }
+            }
+
             let ort_dll = fetch_ort::resolve_ort_dll(cfg.ort_dll_path.as_deref());
             if let (Some(ref dll_path), Some(ref expected_sha)) =
                 (&ort_dll, &cfg.ort_expected_sha256)
@@ -94,7 +103,9 @@ fn main() {
                 }
             }
 
-            let worker = if syki_filter_core::EnabledGroups::from_preset(cfg.preset).needs_layer2() {
+            let worker = if cfg.enable_layer2
+                && syki_filter_core::EnabledGroups::from_preset(cfg.preset).needs_layer2()
+            {
                 let engine_cfg = PiiEngineConfig::from_dir(&cfg.model_dir, ort_dll);
                 match PiiWorkerHandle::spawn(engine_cfg, cfg.worker_queue_capacity) {
                     Ok(w) => Some(w),

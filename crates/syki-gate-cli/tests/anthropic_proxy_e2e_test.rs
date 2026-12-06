@@ -1003,3 +1003,161 @@ async fn test_10_phase2b2_local_openai_offload_and_one_way_ratchet() {
     oai_h.abort();
     cloud_h.abort();
 }
+
+#[tokio::test]
+async fn test_11_p0_p1_ratchet_bypass_schema_thinking_and_sse_error() {
+    use syki_gate_cli::config::{OffloadTarget, RoutingConfig};
+    use syki_gate_wire::anthropic_to_openai::{
+        normalize_local_error_response, OpenAiToAnthropicSse,
+    };
+
+    // 1. Unit check for normalize_local_error_response mapping and OpenAiToAnthropicSse error/input_tokens
+    let e429 = normalize_local_error_response(429, b"{\"error\":{\"message\":\"slow down\"}}");
+    assert_eq!(e429["error"]["type"], "rate_limit_error");
+    let e529 = normalize_local_error_response(529, b"overloaded");
+    assert_eq!(e529["error"]["type"], "overloaded_error");
+
+    let mut sse_conv = OpenAiToAnthropicSse::new("syki-lite");
+    let frames = sse_conv.push_bytes(
+        b"data: {\"error\":{\"message\":\"context length exceeded\"}}\n\n",
+    );
+    let joined = String::from_utf8(frames.concat()).unwrap();
+    assert!(joined.contains("event: error"));
+    assert!(joined.contains("context length exceeded"));
+
+    let mut sse_usage = OpenAiToAnthropicSse::new("syki-lite");
+    let mut u_frames = sse_usage.push_bytes(
+        b"data: {\"id\":\"c1\",\"model\":\"syki-lite\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n",
+    );
+    u_frames.extend(sse_usage.finish());
+    let u_str = String::from_utf8(u_frames.concat()).unwrap();
+    assert!(u_str.contains("\"input_tokens\":15"));
+
+    // 2. E2E check: header-swap ratchet bypass blocked + top-level thinking skips offload + input_schema & signature masked
+    let (cloud_url, cloud_st, cloud_h) = spawn_mock_upstream().await;
+    let oai_st = Arc::new(MockOpenAiState::default());
+    let oai_app = Router::new()
+        .route("/v1/chat/completions", post(mock_openai_handler))
+        .with_state(oai_st.clone());
+    let oai_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let oai_port = oai_listener.local_addr().unwrap().port();
+    let oai_h = tokio::spawn(async move {
+        axum::serve(oai_listener, oai_app).await.unwrap();
+    });
+
+    let cfg = SykiGateConfig {
+        preset: FilterPreset::Strict,
+        enable_layer2: false,
+        anthropic_upstream_url: cloud_url,
+        custom_dictionary: vec![DictEntry {
+            term: "株式会社極秘".into(),
+            category: Category::Org,
+        }],
+        routing: RoutingConfig {
+            enabled: true,
+            block_on_layer0_secret: true,
+            offload_target: OffloadTarget::LocalOpenAi,
+            lightweight_model: None,
+            offload_no_tools_max_tokens: Some(1024),
+            local_openai_url: Some(format!("http://127.0.0.1:{oai_port}/v1/chat/completions")),
+            local_model: Some("syki-lite".to_string()),
+        },
+        ..Default::default()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = AppState::new(cfg, port, "p0-p1-tok".to_string(), None);
+    let app = build_router(state);
+    let proxy_h = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let proxy_url = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
+
+    // 2a. Turn 1 sends raw text to local with X-Syki-Session: sess-A
+    let r1 = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("X-Syki-Session", "sess-A")
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 512,
+            "system": "SystemPrefix1",
+            "messages": [{ "role": "user", "content": "株式会社極秘の件" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+
+    // 2b. Turn 2 swaps X-Syki-Session to sess-B (or omits it) with tools -> MUST STILL BE BLOCKED 403 via prefix ledger!
+    let r2 = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("X-Syki-Session", "sess-B-spoofed")
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 512,
+            "system": "SystemPrefix1",
+            "tools": [{ "name": "Read", "description": "r", "input_schema": { "type": "object" } }],
+            "messages": [{ "role": "user", "content": "株式会社極秘の件" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 403);
+    assert_eq!(cloud_st.recorded.lock().unwrap().len(), 0);
+
+    // 2c. Fresh conversation with top-level thinking: {type: "enabled"} must NOT offload to local;
+    //     input_schema text fields & tool_use.input.signature must be masked on cloud path.
+    let r3 = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("X-Syki-Session", "sess-thinking-top")
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 512,
+            "thinking": { "type": "enabled", "budget_tokens": 256 },
+            "tools": [{
+                "name": "Lookup",
+                "description": "lookup",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "org": { "type": "string", "description": "対象: 株式会社極秘", "default": "株式会社極秘" }
+                    }
+                }
+            }],
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "t1",
+                        "name": "Lookup",
+                        "input": { "signature": "株式会社極秘" }
+                    }]
+                },
+                { "role": "user", "content": "確認" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), 200);
+    let cloud_recs = cloud_st.recorded.lock().unwrap();
+    assert_eq!(cloud_recs.len(), 1);
+    assert_eq!(
+        cloud_recs[0].json_body["tools"][0]["input_schema"]["properties"]["org"]["description"],
+        "対象: [[ORG_A]]"
+    );
+    assert_eq!(
+        cloud_recs[0].json_body["tools"][0]["input_schema"]["properties"]["org"]["default"],
+        "[[ORG_A]]"
+    );
+    assert_eq!(
+        cloud_recs[0].json_body["messages"][0]["content"][0]["input"]["signature"],
+        "[[ORG_A]]"
+    );
+
+    proxy_h.abort();
+    oai_h.abort();
+    cloud_h.abort();
+}

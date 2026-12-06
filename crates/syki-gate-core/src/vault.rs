@@ -143,6 +143,17 @@ impl SessionVault {
 
     pub fn unmask(&mut self, text: &str, strict: bool) -> UnmaskResult {
         self.touch();
+        let trigger_ch = self.format.template.chars().next().unwrap_or('[');
+        if text.is_empty()
+            || self.token_to_orig.is_empty()
+            || (!text.contains('[') && !text.contains(trigger_ch))
+        {
+            return UnmaskResult {
+                restored_text: text.to_string(),
+                restored_count: 0,
+                missing_tokens: Vec::new(),
+            };
+        }
         let mappings: Vec<TokenMapping> = self
             .token_to_orig
             .iter()
@@ -160,7 +171,11 @@ impl SessionVault {
     /// replaces exact tokens with `serde_json::to_string(&original)` stripped of outer quotes.
     pub fn unmask_strict_json_fragment(&mut self, fragment: &str) -> String {
         self.touch();
-        if fragment.is_empty() || self.token_to_orig.is_empty() {
+        let trigger_ch = self.format.template.chars().next().unwrap_or('[');
+        if fragment.is_empty()
+            || self.token_to_orig.is_empty()
+            || (!fragment.contains('[') && !fragment.contains(trigger_ch))
+        {
             return fragment.to_string();
         }
         let mappings: Vec<TokenMapping> = self
@@ -197,24 +212,52 @@ impl SessionVault {
     }
 }
 
-/// LRU + Idle TTL store of per-session vaults.
+/// LRU + Idle TTL store of per-session vaults with an eviction-immune one-way lock ledger.
 pub struct VaultStore {
     vaults: HashMap<String, SessionVault>,
     lru: VecDeque<String>,
     max_sessions: usize,
     idle_ttl: Duration,
     default_format: PlaceholderFormat,
+    /// Independent ledger immune to LRU/TTL eviction so local-only locks cannot be bypassed.
+    locked_sessions: HashSet<String>,
+    max_locked_sessions: usize,
 }
 
 impl VaultStore {
     pub fn new(max_sessions: usize, idle_ttl: Duration, default_format: PlaceholderFormat) -> Self {
+        let cap = max_sessions.max(1);
         Self {
             vaults: HashMap::new(),
             lru: VecDeque::new(),
-            max_sessions: max_sessions.max(1),
+            max_sessions: cap,
             idle_ttl,
             default_format,
+            locked_sessions: HashSet::new(),
+            max_locked_sessions: cap.saturating_mul(16).max(4096),
         }
+    }
+
+    pub fn is_session_local_only_locked(&self, session_id: &str) -> bool {
+        self.locked_sessions.contains(session_id)
+            || self
+                .vaults
+                .get(session_id)
+                .map(|v| v.is_local_only_locked())
+                .unwrap_or(false)
+    }
+
+    pub fn lock_session_local_only(&mut self, session_id: &str) -> Result<(), String> {
+        if !self.locked_sessions.contains(session_id) {
+            if self.locked_sessions.len() >= self.max_locked_sessions {
+                return Err("Locked session ledger capacity exceeded (Fail-Closed)".to_string());
+            }
+            self.locked_sessions.insert(session_id.to_string());
+        }
+        if let Some(v) = self.vaults.get_mut(session_id) {
+            v.lock_local_only();
+        }
+        Ok(())
     }
 
     pub fn evict_expired(&mut self) {
@@ -233,6 +276,7 @@ impl VaultStore {
 
     pub fn get_or_create_mut(&mut self, session_id: &str) -> &mut SessionVault {
         self.evict_expired();
+        let locked = self.locked_sessions.contains(session_id);
         if !self.vaults.contains_key(session_id) {
             while self.vaults.len() >= self.max_sessions {
                 if let Some(oldest) = self.lru.pop_front() {
@@ -241,14 +285,20 @@ impl VaultStore {
                     break;
                 }
             }
-            self.vaults.insert(
-                session_id.to_string(),
-                SessionVault::new(self.default_format.clone()),
-            );
+            let mut v = SessionVault::new(self.default_format.clone());
+            if locked {
+                v.lock_local_only();
+            }
+            self.vaults.insert(session_id.to_string(), v);
             self.lru.push_back(session_id.to_string());
         } else {
             self.lru.retain(|x| x != session_id);
             self.lru.push_back(session_id.to_string());
+            if locked {
+                if let Some(v) = self.vaults.get_mut(session_id) {
+                    v.lock_local_only();
+                }
+            }
         }
         self.vaults.get_mut(session_id).unwrap()
     }

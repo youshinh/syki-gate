@@ -2,13 +2,14 @@
 
 listen = "127.0.0.1:8787"
 anthropic_upstream_url = "https://api.anthropic.com"
-model_dir = "C:\\Users\\yoush\\Documents\\syki-lite\\tools\\pii\\hf_release"
-# ort_dll_path = "C:\\Users\\yoush\\Documents\\syki-gate\\target\\release\\onnxruntime.dll"
+model_dir = "<path-to-hf_release>"
+# ort_dll_path = "<path-to-syki-gate>\\target\\release\\onnxruntime.dll"
 # ort_expected_sha256 = "<sha256-of-onnxruntime.dll>"
 
 preset = "strict"
+# enable_layer2 = true
 allowed_roots = [
-  "C:\\Users\\yoush\\Documents\\syki-gate"
+  "<path-to-allowed-dir>"
 ]
 
 vault_max_sessions = 256

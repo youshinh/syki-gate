@@ -99,13 +99,13 @@ pub fn write_session_token_atomic(path: &Path, token: &str) -> Result<(), String
         .map(|p| p.join(&tmp_name))
         .unwrap_or_else(|| PathBuf::from(&tmp_name));
 
+    // Create empty temp file, apply current-user-only protected DACL, THEN write token & atomically replace.
     {
-        let mut f = fs::File::create(&tmp_path)
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
             .map_err(|e| format!("create tmp {}: {e}", tmp_path.display()))?;
-        f.write_all(token.as_bytes())
-            .map_err(|e| format!("write tmp {}: {e}", tmp_path.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("sync tmp {}: {e}", tmp_path.display()))?;
     }
 
     // Apply current-user-only protected DACL (inheritance disabled) to tmp_path before atomic replace
@@ -180,6 +180,22 @@ pub fn write_session_token_atomic(path: &Path, token: &str) -> Result<(), String
             return Err(format!("SetNamedSecurityInfoW failed: {sec_res}"));
         }
 
+        // Now write token into the ACL-protected temp file before atomic replace
+        {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .map_err(|e| {
+                    let _ = fs::remove_file(&tmp_path);
+                    format!("open tmp for write {}: {e}", tmp_path.display())
+                })?;
+            if let Err(e) = f.write_all(token.as_bytes()).and_then(|_| f.sync_all()) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("write tmp {}: {e}", tmp_path.display()));
+            }
+        }
+
         let mut wide_dest: Vec<u16> = path.as_os_str().encode_wide().collect();
         wide_dest.push(0);
         if MoveFileExW(
@@ -199,8 +215,37 @@ pub fn write_session_token_atomic(path: &Path, token: &str) -> Result<(), String
 
 #[cfg(not(windows))]
 pub fn write_session_token_atomic(path: &Path, token: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("{e}"))?;
     }
-    fs::write(path, token).map_err(|e| format!("{e}"))
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("session.token"),
+        std::process::id()
+    );
+    let tmp_path = path
+        .parent()
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| PathBuf::from(&tmp_name));
+
+    let mut f = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .map_err(|e| format!("create tmp {}: {e}", tmp_path.display()))?;
+    if let Err(e) = f.write_all(token.as_bytes()).and_then(|_| f.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("write tmp {}: {e}", tmp_path.display()));
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("rename {}: {e}", path.display()));
+    }
+    Ok(())
 }

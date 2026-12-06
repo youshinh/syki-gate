@@ -88,6 +88,25 @@ pub struct UnmaskResult {
     pub missing_tokens: Vec<String>,
 }
 
+pub fn collides_with_input(text: &str, candidate: &str, drift_tolerant: bool) -> bool {
+    if text.contains(candidate) {
+        return true;
+    }
+    if drift_tolerant && candidate.starts_with('[') && candidate.ends_with(']') {
+        let inner = candidate
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim();
+        if !inner.is_empty() {
+            let pat = format!(r"(?i)\[\[?\s*{}\s*\]\]?", regex::escape(inner));
+            if let Ok(re) = Regex::new(&pat) {
+                return re.is_match(text);
+            }
+        }
+    }
+    false
+}
+
 pub fn mask_with_spans(
     text: &str,
     merged_spans: &[DetectedSpan],
@@ -101,14 +120,31 @@ pub fn mask_with_spans(
         };
     }
 
+    let safe_spans: Vec<&DetectedSpan> = merged_spans
+        .iter()
+        .filter(|s| {
+            s.start < s.end
+                && s.end <= text.len()
+                && text.is_char_boundary(s.start)
+                && text.is_char_boundary(s.end)
+        })
+        .collect();
+    if safe_spans.is_empty() {
+        return MaskResult {
+            masked_text: text.to_string(),
+            mappings: Vec::new(),
+            hit_count: 0,
+        };
+    }
+
     let mut category_counters: HashMap<Category, usize> = HashMap::new();
     let mut token_by_key: HashMap<(Category, String), String> = HashMap::new();
     let mut used_tokens: HashSet<String> = HashSet::new();
     let mut mappings: Vec<TokenMapping> = Vec::new();
     let mut token_to_mapping_idx: HashMap<String, usize> = HashMap::new();
-    let mut replacements: Vec<String> = Vec::with_capacity(merged_spans.len());
+    let mut replacements: Vec<String> = Vec::with_capacity(safe_spans.len());
 
-    for span in merged_spans {
+    for span in &safe_spans {
         if span.irreversible {
             replacements.push(IRREVERSIBLE_MASK.to_string());
             continue;
@@ -122,7 +158,9 @@ pub fn mask_with_spans(
             let candidate = loop {
                 let cand = format.format_token(span.category, count);
                 count += 1;
-                if !used_tokens.contains(&cand) && !text.contains(&cand) {
+                if !used_tokens.contains(&cand)
+                    && !collides_with_input(text, &cand, format.drift_tolerant)
+                {
                     break cand;
                 }
             };
@@ -149,7 +187,10 @@ pub fn mask_with_spans(
     // Apply in reverse byte-offset order
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    for (span, repl) in merged_spans.iter().zip(replacements.iter()) {
+    for (span, repl) in safe_spans.iter().zip(replacements.iter()) {
+        if span.start < cursor {
+            continue;
+        }
         out.push_str(&text[cursor..span.start]);
         out.push_str(repl);
         cursor = span.end;
@@ -159,7 +200,7 @@ pub fn mask_with_spans(
     MaskResult {
         masked_text: out,
         mappings,
-        hit_count: merged_spans.len(),
+        hit_count: safe_spans.len(),
     }
 }
 

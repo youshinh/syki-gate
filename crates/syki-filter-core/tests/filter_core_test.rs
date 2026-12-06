@@ -309,3 +309,41 @@ fn test_live_model_sliding_window_512_boundary_and_fail_closed_sha() {
     let p95 = times_ms[p95_idx.min(times_ms.len() - 1)];
     println!("[BENCH_500_CHARS] runs=20 P50={p50:.2}ms P95={p95:.2}ms min={:.2}ms max={:.2}ms", times_ms[0], times_ms[times_ms.len() - 1]);
 }
+
+#[test]
+fn test_layer0_extended_schemes_bearer_escaped_quotes_and_drift_collision() {
+    let text = [
+        "DB: postgres://admin:dbpass99@db.local/app?password=qpass",
+        "Cache: redis://:redispw@cache.local:6379",
+        "WS: wss://u:wspw@ws.local/s?access_key=wskey99",
+        "Auth: token: Bearer abcd1234",
+        r#"Escaped: api_key: "ab\"cd1234""#,
+    ]
+    .join("\n");
+
+    let spans = detect_layer0_spans(&text);
+    let merged = merge_spans(&text, spans).unwrap();
+    let res = mask_with_spans(&text, &merged, &PlaceholderFormat::default());
+    assert!(!res.masked_text.contains("dbpass99"));
+    assert!(!res.masked_text.contains("qpass"));
+    assert!(!res.masked_text.contains("redispw"));
+    assert!(!res.masked_text.contains("wspw"));
+    assert!(!res.masked_text.contains("wskey99"));
+    assert!(!res.masked_text.contains("abcd1234"));
+    assert!(!res.masked_text.contains(r#"ab\"cd1234"#));
+
+    // Drift-tolerant collision skip: `[org_a]` in input must force `[[ORG_B]]`
+    let drift_input = "既出 [org_a] と 株式会社テスト";
+    let org_s = drift_input.find("株式会社テスト").unwrap();
+    let org_spans = vec![DetectedSpan {
+        start: org_s,
+        end: org_s + "株式会社テスト".len(),
+        category: Category::Org,
+        layer: Layer::Layer2,
+        irreversible: false,
+        priority: 0,
+        score: 0.95,
+    }];
+    let drift_res = mask_with_spans(drift_input, &org_spans, &PlaceholderFormat::default());
+    assert_eq!(drift_res.masked_text, "既出 [org_a] と [[ORG_B]]");
+}

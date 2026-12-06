@@ -9,7 +9,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -66,6 +66,8 @@ impl AppState {
         let cache = SpanCache::new(config.cache_capacity);
         let (events_tx, _) = broadcast::channel(256);
         let http_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120))
             .build()
             .expect("reqwest client");
         Arc::new(Self {
@@ -507,7 +509,12 @@ async fn dispatch_tool(
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or((-32602, "Missing 'path' argument".to_string()))?;
-            let do_mask = args.get("mask").and_then(|v| v.as_bool()).unwrap_or(true);
+            if args.get("mask").and_then(|v| v.as_bool()) == Some(false) {
+                return Err((
+                    -32602,
+                    "mask=false is disabled in gate_safe_read (Fail-Closed)".to_string(),
+                ));
+            }
             let enabled = parse_preset(args.get("preset"), state.config.preset);
 
             let policy = AttachmentPolicy {
@@ -527,33 +534,24 @@ async fn dispatch_tool(
             let mut out_blocks = Vec::with_capacity(extracted.blocks.len());
 
             for block in extracted.blocks {
-                if do_mask {
-                    let spans = detect_all_spans(state, &block.content, enabled)
-                        .await
-                        .map_err(|e| (-32000, e))?;
-                    for s in &spans {
-                        cats.insert(s.category.token_prefix().to_string());
-                    }
-                    let masked = {
-                        let mut vs = state.vaults.lock().await;
-                        vs.get_or_create_mut(session_id)
-                            .apply_spans(&block.content, &spans)
-                    };
-                    total_hits += masked.hit_count;
-                    out_blocks.push(json!({
-                        "id": block.id,
-                        "kind": block.kind,
-                        "content": masked.masked_text,
-                        "hit_count": masked.hit_count,
-                    }));
-                } else {
-                    out_blocks.push(json!({
-                        "id": block.id,
-                        "kind": block.kind,
-                        "content": block.content,
-                        "hit_count": 0,
-                    }));
+                let spans = detect_all_spans(state, &block.content, enabled)
+                    .await
+                    .map_err(|e| (-32000, e))?;
+                for s in &spans {
+                    cats.insert(s.category.token_prefix().to_string());
                 }
+                let masked = {
+                    let mut vs = state.vaults.lock().await;
+                    vs.get_or_create_mut(session_id)
+                        .apply_spans(&block.content, &spans)
+                };
+                total_hits += masked.hit_count;
+                out_blocks.push(json!({
+                    "id": block.id,
+                    "kind": block.kind,
+                    "content": masked.masked_text,
+                    "hit_count": masked.hit_count,
+                }));
             }
 
             let cat_vec: Vec<String> = cats.into_iter().collect();
@@ -632,11 +630,13 @@ async fn proxy_anthropic(
         .get("X-Syki-Session")
         .and_then(|v| v.to_str().ok());
     let session_id = derive_session_id(header_sess, &json_body);
+    let prefix_session_id = derive_session_id(None, &json_body);
     let enabled = EnabledGroups::from_preset(state.config.preset);
 
     let is_local_locked = {
-        let mut vaults = state.vaults.lock().await;
-        vaults.get_or_create_mut(&session_id).is_local_only_locked()
+        let vaults = state.vaults.lock().await;
+        vaults.is_session_local_only_locked(&session_id)
+            || vaults.is_session_local_only_locked(&prefix_session_id)
     };
 
     let local_offload_configured = state.config.routing.enabled
@@ -654,7 +654,14 @@ async fn proxy_anthropic(
 
     if is_local_locked {
         if local_offload_configured && pure_text {
-            return proxy_to_local_openai(state, path, &session_id, &json_body).await;
+            return proxy_to_local_openai(
+                state,
+                path,
+                &session_id,
+                &prefix_session_id,
+                &json_body,
+            )
+            .await;
         }
         emit_event_meta(
             &state,
@@ -676,16 +683,61 @@ async fn proxy_anthropic(
     }
 
     if local_offload_configured && pure_text && under_max_tokens {
-        return proxy_to_local_openai(state, path, &session_id, &json_body).await;
+        return proxy_to_local_openai(
+            state,
+            path,
+            &session_id,
+            &prefix_session_id,
+            &json_body,
+        )
+        .await;
     }
 
+    // Phase 1 (unlocked): precompute Layer 0/1/2 spans without holding `vaults` mutex
+    let precomputed = Arc::new(AsyncMutex::new(HashMap::<String, Vec<DetectedSpan>>::new()));
+    {
+        let mut scan_clone = json_body.clone();
+        let mut scratch_vault = syki_gate_core::vault::SessionVault::new(PlaceholderFormat::default());
+        let state_ref = Arc::clone(&state);
+        let pre_ref = Arc::clone(&precomputed);
+        let pre_res = patch_outbound_request(&mut scan_clone, &mut scratch_vault, mode, |txt| {
+            let st = Arc::clone(&state_ref);
+            let pre = Arc::clone(&pre_ref);
+            async move {
+                {
+                    let map = pre.lock().await;
+                    if let Some(cached) = map.get(&txt) {
+                        return Ok(cached.clone());
+                    }
+                }
+                let spans = detect_all_spans(&st, &txt, enabled).await?;
+                pre.lock().await.insert(txt, spans.clone());
+                Ok(spans)
+            }
+        })
+        .await;
+        match pre_res {
+            Ok(_) => {}
+            Err(WireError::Forbidden(msg)) => return (StatusCode::FORBIDDEN, msg).into_response(),
+            Err(WireError::UnsupportedEncoding(enc)) => {
+                return (
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    format!("Unsupported Content-Encoding: {enc}"),
+                )
+                    .into_response()
+            }
+            Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+        }
+    }
+
+    // Phase 2 (locked, synchronous lookup only — zero `.await` inference inside mutex)
     let stats = {
+        let pre_map = precomputed.lock().await;
         let mut vaults = state.vaults.lock().await;
         let vault = vaults.get_or_create_mut(&session_id);
-        let state_ref = Arc::clone(&state);
         patch_outbound_request(&mut json_body, vault, mode, |txt| {
-            let st = Arc::clone(&state_ref);
-            async move { detect_all_spans(&st, &txt, enabled).await }
+            let spans = pre_map.get(&txt).cloned().unwrap_or_default();
+            std::future::ready(Ok(spans))
         })
         .await
     };
@@ -780,6 +832,9 @@ async fn proxy_anthropic(
                 | "accept-encoding"
                 | "content-type"
                 | "x-syki-session"
+                | "authorization"
+                | "cookie"
+                | "proxy-authorization"
                 | "connection"
                 | "transfer-encoding"
         ) {
@@ -868,7 +923,7 @@ async fn proxy_anthropic(
         return (status, passthrough_headers, body).into_response();
     }
 
-    let resp_bytes = match upstream_resp.bytes().await {
+    let resp_bytes = match read_bounded_response_bytes(upstream_resp, 32 * 1024 * 1024).await {
         Ok(b) => b,
         Err(e) => {
             return (StatusCode::BAD_GATEWAY, format!("Upstream read error: {e}")).into_response()
@@ -889,10 +944,27 @@ async fn proxy_anthropic(
     (status, passthrough_headers, resp_bytes).into_response()
 }
 
+async fn read_bounded_response_bytes(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Bytes, String> {
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(item) = stream.next().await {
+        let chunk = item.map_err(|e| format!("stream chunk: {e}"))?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response exceeds maximum size ({max_bytes} bytes)"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(buf))
+}
+
 async fn proxy_to_local_openai(
     state: Arc<AppState>,
     path: &str,
     session_id: &str,
+    prefix_session_id: &str,
     anthropic_body: &Value,
 ) -> Response {
     if state.config.routing.block_on_layer0_secret && has_layer0_secret_in_request(anthropic_body) {
@@ -915,21 +987,47 @@ async fn proxy_to_local_openai(
         return (StatusCode::FORBIDDEN, Json(err_json)).into_response();
     }
 
-    let Some(local_url) = state.config.routing.effective_local_openai_url() else {
-        return (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({
-                "type": "error",
-                "error": { "type": "api_error", "message": "local_openai_url is not configured" }
-            })),
-        )
-            .into_response();
+    let local_url = match state.config.routing.effective_local_openai_url() {
+        Ok(Some(u)) => u,
+        Ok(None) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "type": "error",
+                    "error": { "type": "api_error", "message": "local_openai_url is not configured" }
+                })),
+            )
+                .into_response();
+        }
+        Err(msg) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "type": "error",
+                    "error": { "type": "invalid_request_error", "message": msg }
+                })),
+            )
+                .into_response();
+        }
     };
 
-    // Engage one-way ratchet BEFORE sending raw plaintext to local model
+    // Engage one-way ratchet on BOTH session_id and prefix_session_id BEFORE sending raw plaintext
     {
         let mut vaults = state.vaults.lock().await;
-        vaults.get_or_create_mut(session_id).lock_local_only();
+        if let Err(msg) = vaults
+            .lock_session_local_only(session_id)
+            .and_then(|_| vaults.lock_session_local_only(prefix_session_id))
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "type": "error",
+                    "error": { "type": "invalid_request_error", "message": msg }
+                })),
+            )
+                .into_response();
+        }
+        let _ = vaults.get_or_create_mut(session_id);
     }
 
     let target_model = state
@@ -1013,7 +1111,7 @@ async fn proxy_to_local_openai(
         return (StatusCode::OK, hdrs, body).into_response();
     }
 
-    let resp_bytes = match upstream_resp.bytes().await {
+    let resp_bytes = match read_bounded_response_bytes(upstream_resp, 32 * 1024 * 1024).await {
         Ok(b) => b,
         Err(e) => {
             let err_json = normalize_local_error_response(502, e.to_string().as_bytes());

@@ -102,3 +102,18 @@ fn test_span_cache_keyed_blake3_salted() {
     assert_eq!(cache1.len(), 2);
     assert!(cache1.get(&k1).is_none());
 }
+
+#[test]
+fn test_vault_lock_ledger_survives_lru_eviction() {
+    let mut store = VaultStore::new(1, Duration::from_secs(60), PlaceholderFormat::default());
+    store.lock_session_local_only("sess-locked").unwrap();
+    let _ = store.get_or_create_mut("sess-locked");
+    // Force LRU eviction by creating another session when max_sessions=1
+    let _ = store.get_or_create_mut("sess-other");
+    assert_eq!(store.active_sessions(), 1);
+
+    // Lock ledger must still report locked and re-apply lock on recreation
+    assert!(store.is_session_local_only_locked("sess-locked"));
+    let recreated = store.get_or_create_mut("sess-locked");
+    assert!(recreated.is_local_only_locked());
+}

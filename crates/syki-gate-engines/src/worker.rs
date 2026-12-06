@@ -3,6 +3,8 @@ use syki_filter_core::DetectedSpan;
 use syki_gate_core::GateError;
 use tokio::sync::{mpsc, oneshot};
 
+pub const MAX_WORKER_INPUT_BYTES: usize = 2 * 1024 * 1024;
+
 struct WorkerRequest {
     text: String,
     reply_tx: oneshot::Sender<Result<Vec<DetectedSpan>, GateError>>,
@@ -38,7 +40,14 @@ impl PiiWorkerHandle {
                 };
 
                 while let Some(req) = rx.blocking_recv() {
-                    let res = engine.extract_spans(&req.text).map_err(GateError::Filter);
+                    let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        engine.extract_spans(&req.text)
+                    })) {
+                        Ok(r) => r.map_err(GateError::Filter),
+                        Err(_) => Err(GateError::Worker(
+                            "ONNX worker panicked during inference".to_string(),
+                        )),
+                    };
                     let _ = req.reply_tx.send(res);
                 }
             })
@@ -52,6 +61,12 @@ impl PiiWorkerHandle {
     }
 
     pub async fn extract_spans(&self, text: String) -> Result<Vec<DetectedSpan>, GateError> {
+        if text.len() > MAX_WORKER_INPUT_BYTES {
+            return Err(GateError::FileTooLarge {
+                size: text.len() as u64,
+                limit: MAX_WORKER_INPUT_BYTES as u64,
+            });
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(WorkerRequest { text, reply_tx })

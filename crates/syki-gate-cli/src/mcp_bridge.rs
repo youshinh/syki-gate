@@ -1,18 +1,59 @@
+use crate::config::is_loopback_http_url;
+use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
+use std::time::Duration;
+
+fn extract_jsonrpc_id(line: &str) -> Option<Value> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    let id = v.get("id")?.clone();
+    if id.is_null() {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+fn write_jsonrpc_error<W: Write>(out: &mut W, line: &str, msg: &str) -> Result<(), String> {
+    if let Some(id) = extract_jsonrpc_id(line) {
+        let err_obj = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32000,
+                "message": msg
+            }
+        });
+        writeln!(out, "{err_obj}").map_err(|e| format!("stdout write error: {e}"))?;
+        out.flush().map_err(|e| format!("stdout flush error: {e}"))?;
+    }
+    Ok(())
+}
 
 /// Pure stateless stdio <-> HTTP bridge for MCP.
+/// - Validates `base_url` is strictly loopback (`127.0.0.1` / `localhost` / `[::1]`).
 /// - Never initializes ONNX Runtime (`ort`).
 /// - Logs strictly to `stderr`.
 /// - Generates a UUIDv4 `X-Syki-Session` at startup.
 /// - Retries once on HTTP 401 by re-reading `session.token` (never auto-starts `serve`).
 /// - Produces NO `stdout` output on HTTP 202/204 (e.g. JSON-RPC Notifications).
+/// - Returns JSON-RPC `-32000` error to `stdout` on transport/auth failure for requests with `id`.
 /// - Exits immediately on `stdin` EOF.
 pub fn run_mcp_bridge(base_url: &str, token_path: &Path) -> Result<(), String> {
+    if !is_loopback_http_url(base_url) {
+        return Err(format!(
+            "Refusing non-loopback MCP bridge base_url (Fail-Closed): {base_url}"
+        ));
+    }
+
     let session_id = uuid::Uuid::new_v4().to_string();
     let mcp_url = format!("{}/mcp", base_url.trim_end_matches('/'));
     let mut token = read_token(token_path).unwrap_or_default();
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout(Duration::from_secs(60))
+        .build();
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -31,7 +72,7 @@ pub fn run_mcp_bridge(base_url: &str, token_path: &Path) -> Result<(), String> {
             continue;
         }
 
-        match post_mcp(&mcp_url, &token, &session_id, trimmed) {
+        match post_mcp(&agent, &mcp_url, &token, &session_id, trimmed) {
             PostOutcome::OkBody(body) => {
                 if !body.trim().is_empty() {
                     writeln!(out_lock, "{}", body.trim())
@@ -41,14 +82,11 @@ pub fn run_mcp_bridge(base_url: &str, token_path: &Path) -> Result<(), String> {
                         .map_err(|e| format!("stdout flush error: {e}"))?;
                 }
             }
-            PostOutcome::AcceptedNoOutput => {
-                // HTTP 202/204 for JSON-RPC notifications: emit nothing to stdout
-            }
+            PostOutcome::AcceptedNoOutput => {}
             PostOutcome::Unauthorized => {
-                // Retry once by re-reading session.token
                 if let Ok(refreshed) = read_token(token_path) {
                     token = refreshed;
-                    match post_mcp(&mcp_url, &token, &session_id, trimmed) {
+                    match post_mcp(&agent, &mcp_url, &token, &session_id, trimmed) {
                         PostOutcome::OkBody(body) => {
                             if !body.trim().is_empty() {
                                 writeln!(out_lock, "{}", body.trim())
@@ -60,21 +98,27 @@ pub fn run_mcp_bridge(base_url: &str, token_path: &Path) -> Result<(), String> {
                         }
                         PostOutcome::AcceptedNoOutput => {}
                         PostOutcome::Unauthorized => {
-                            eprintln!("[syki-gate mcp] 401 Unauthorized after token reload");
+                            let msg = "401 Unauthorized after token reload";
+                            eprintln!("[syki-gate mcp] {msg}");
+                            write_jsonrpc_error(&mut out_lock, trimmed, msg)?;
                         }
                         PostOutcome::TransportError(err) => {
                             eprintln!("[syki-gate mcp] request failed after retry: {err}");
+                            write_jsonrpc_error(&mut out_lock, trimmed, &err)?;
                         }
                     }
                 } else {
-                    eprintln!(
-                        "[syki-gate mcp] 401 Unauthorized and failed to read token at {}",
+                    let msg = format!(
+                        "401 Unauthorized and failed to read token at {}",
                         token_path.display()
                     );
+                    eprintln!("[syki-gate mcp] {msg}");
+                    write_jsonrpc_error(&mut out_lock, trimmed, &msg)?;
                 }
             }
             PostOutcome::TransportError(err) => {
                 eprintln!("[syki-gate mcp] request error: {err}");
+                write_jsonrpc_error(&mut out_lock, trimmed, &err)?;
             }
         }
     }
@@ -95,8 +139,15 @@ enum PostOutcome {
     TransportError(String),
 }
 
-fn post_mcp(url: &str, token: &str, session_id: &str, body: &str) -> PostOutcome {
-    let resp = ureq::post(url)
+fn post_mcp(
+    agent: &ureq::Agent,
+    url: &str,
+    token: &str,
+    session_id: &str,
+    body: &str,
+) -> PostOutcome {
+    let resp = agent
+        .post(url)
         .set("Content-Type", "application/json")
         .set("Authorization", &format!("Bearer {token}"))
         .set("X-Syki-Session", session_id)
@@ -109,7 +160,7 @@ fn post_mcp(url: &str, token: &str, session_id: &str, body: &str) -> PostOutcome
                 return PostOutcome::AcceptedNoOutput;
             }
             let mut text = String::new();
-            if let Err(e) = r.into_reader().read_to_string(&mut text) {
+            if let Err(e) = r.into_reader().take(16 * 1024 * 1024).read_to_string(&mut text) {
                 return PostOutcome::TransportError(format!("read response: {e}"));
             }
             PostOutcome::OkBody(text)

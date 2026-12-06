@@ -346,38 +346,33 @@ fn push_and_take_ready(
 }
 
 /// Determine how many leading bytes of `buf` can be safely unmasked & flushed without splitting
-/// a `[[...]]` placeholder token.
-/// - Holds at most `MAX_PENDING_BYTES` (32 bytes) when `[[` is detected without a closing `]]`.
-/// - Holds a trailing single `[` (1 byte) in case the next chunk starts with `[`.
+/// a `[[...]]` or `[...]` placeholder token.
+/// - Holds at most `MAX_PENDING_BYTES` (32 bytes) when `[` is detected without a closing `]`.
 fn compute_safe_flush_boundary(buf: &str) -> usize {
-    if let Some(open_pos) = buf.rfind("[[") {
+    if let Some(mut open_pos) = buf.rfind('[') {
+        if open_pos > 0 && buf.as_bytes()[open_pos - 1] == b'[' {
+            open_pos -= 1;
+        }
         let after_open = &buf[open_pos..];
-        if after_open.contains("]]") {
-            // Complete placeholder in buffer; check if there's a trailing incomplete `[` after it
-            if let Some(last_close) = after_open.rfind("]]") {
-                let after_close_pos = open_pos + last_close + 2;
-                if buf[after_close_pos..].ends_with('[') {
-                    return buf.len() - 1;
-                }
-            }
+        let is_double = after_open.starts_with("[[");
+        let closed = if is_double {
+            after_open.contains("]]")
+        } else {
+            after_open.contains(']')
+        };
+        if closed {
             return buf.len();
         }
-        // `[[` found without `]]`
         if after_open.len() <= MAX_PENDING_BYTES {
             return open_pos;
         }
-        // Exceeded 32 bytes without `]]`: not a valid placeholder; flush up to a safe char boundary
+        // Exceeded 32 bytes without closing bracket: not a valid placeholder; flush up to safe boundary
         let excess_end = buf.len() - MAX_PENDING_BYTES;
         let mut safe = excess_end;
         while safe > 0 && !buf.is_char_boundary(safe) {
             safe -= 1;
         }
         return safe;
-    }
-
-    // No `[[` in buffer, but a single trailing `[` might be the first byte of `[[`
-    if buf.ends_with('[') {
-        return buf.len() - 1;
     }
 
     buf.len()

@@ -1,6 +1,6 @@
-use calamine::{open_workbook, Data, Reader, SheetVisible, Xlsx};
+use calamine::{open_workbook_from_rs, Data, Reader, SheetVisible, Xlsx};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 use syki_gate_core::attachment::{AttachmentExtractor, AttachmentPolicy, ExtractedAttachment};
 use syki_gate_core::ir::{Block, BlockKind};
@@ -13,18 +13,29 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "log", "ini", "cfg",
 ];
 
+fn normalize_component_str(s: &str) -> String {
+    #[cfg(windows)]
+    {
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s.to_string()
+    }
+}
+
 fn normalize_components(p: &Path) -> Vec<String> {
     p.components()
         .filter_map(|c| match c {
             Component::Prefix(pref) => {
                 let s = pref.as_os_str().to_string_lossy();
                 let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
-                Some(stripped.to_ascii_lowercase())
+                Some(normalize_component_str(stripped))
             }
             Component::RootDir => None,
             Component::CurDir => None,
             Component::ParentDir => Some("..".to_string()),
-            Component::Normal(os) => Some(os.to_string_lossy().to_ascii_lowercase()),
+            Component::Normal(os) => Some(normalize_component_str(&os.to_string_lossy())),
         })
         .collect()
 }
@@ -164,15 +175,33 @@ impl AttachmentExtractor for SafeAttachmentExtractor {
         if xlsx {
             extract_xlsx(&canon_path, policy)
         } else {
-            extract_text(&canon_path)
+            extract_text(&canon_path, policy)
         }
     }
 }
 
-fn extract_text(path: &Path) -> Result<ExtractedAttachment, GateError> {
-    let mut file = File::open(path)?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
+const MAX_XLSX_UNCOMPRESSED_HARD_CAP: u64 = 128 * 1024 * 1024;
+const MAX_XLSX_ROWS: usize = 200_000;
+const MAX_XLSX_CHARS: usize = 16 * 1024 * 1024;
+
+fn extract_text(path: &Path, policy: &AttachmentPolicy) -> Result<ExtractedAttachment, GateError> {
+    let file = File::open(path)?;
+    let meta_len = file.metadata()?.len();
+    if meta_len > policy.max_text_bytes {
+        return Err(GateError::FileTooLarge {
+            size: meta_len,
+            limit: policy.max_text_bytes,
+        });
+    }
+    let mut buf = Vec::with_capacity(meta_len.min(1024 * 1024) as usize);
+    file.take(policy.max_text_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > policy.max_text_bytes {
+        return Err(GateError::FileTooLarge {
+            size: buf.len() as u64,
+            limit: policy.max_text_bytes,
+        });
+    }
     let text = String::from_utf8(buf)
         .map_err(|e| GateError::Extraction(format!("Invalid UTF-8 in {}: {e}", path.display())))?;
 
@@ -184,27 +213,63 @@ fn extract_text(path: &Path) -> Result<ExtractedAttachment, GateError> {
     })
 }
 
-fn detect_xlsx_comments(path: &Path) -> bool {
-    let Ok(file) = File::open(path) else {
-        return false;
-    };
-    let Ok(archive) = ZipArchive::new(file) else {
-        return false;
-    };
-    for name in archive.file_names() {
-        let lower = name.to_ascii_lowercase();
+fn inspect_xlsx_archive(
+    zip_bytes: &[u8],
+    max_uncompressed: u64,
+) -> Result<bool, GateError> {
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| GateError::Extraction(format!("Invalid xlsx zip: {e}")))?;
+    let mut total_uncompressed: u64 = 0;
+    let mut has_comments = false;
+
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| GateError::Extraction(format!("Invalid xlsx zip entry: {e}")))?;
+        total_uncompressed = total_uncompressed.saturating_add(entry.size());
+        if total_uncompressed > max_uncompressed {
+            return Err(GateError::FileTooLarge {
+                size: total_uncompressed,
+                limit: max_uncompressed,
+            });
+        }
+        let lower = entry.name().to_ascii_lowercase();
         if (lower.starts_with("xl/comments") || lower.starts_with("xl/threadedcomments/"))
             && lower.ends_with(".xml")
         {
-            return true;
+            has_comments = true;
         }
     }
-    false
+
+    Ok(has_comments)
 }
 
 fn extract_xlsx(path: &Path, policy: &AttachmentPolicy) -> Result<ExtractedAttachment, GateError> {
-    let has_comments = detect_xlsx_comments(path);
-    let mut workbook: Xlsx<_> = open_workbook(path)
+    let file = File::open(path)?;
+    let meta_len = file.metadata()?.len();
+    if meta_len > policy.max_xlsx_bytes {
+        return Err(GateError::FileTooLarge {
+            size: meta_len,
+            limit: policy.max_xlsx_bytes,
+        });
+    }
+    let mut zip_bytes = Vec::with_capacity(meta_len.min(4 * 1024 * 1024) as usize);
+    file.take(policy.max_xlsx_bytes.saturating_add(1))
+        .read_to_end(&mut zip_bytes)?;
+    if zip_bytes.len() as u64 > policy.max_xlsx_bytes {
+        return Err(GateError::FileTooLarge {
+            size: zip_bytes.len() as u64,
+            limit: policy.max_xlsx_bytes,
+        });
+    }
+
+    let max_uncompressed = policy
+        .max_xlsx_bytes
+        .saturating_mul(8)
+        .min(MAX_XLSX_UNCOMPRESSED_HARD_CAP);
+    let has_comments = inspect_xlsx_archive(&zip_bytes, max_uncompressed)?;
+
+    let mut workbook: Xlsx<_> = open_workbook_from_rs(Cursor::new(zip_bytes))
         .map_err(|e| GateError::Extraction(format!("Failed to open xlsx: {e}")))?;
 
     let mut has_hidden_sheets = false;
@@ -215,6 +280,8 @@ fn extract_xlsx(path: &Path, policy: &AttachmentPolicy) -> Result<ExtractedAttac
 
     let sheets = workbook.sheets_metadata().to_vec();
     let mut blocks = Vec::new();
+    let mut total_rows: usize = 0;
+    let mut total_chars: usize = 0;
 
     for meta in sheets {
         if meta.visible != SheetVisible::Visible {
@@ -229,6 +296,13 @@ fn extract_xlsx(path: &Path, policy: &AttachmentPolicy) -> Result<ExtractedAttac
 
         let mut lines = Vec::new();
         for (r_idx, row) in range.rows().enumerate() {
+            total_rows += 1;
+            if total_rows > MAX_XLSX_ROWS {
+                return Err(GateError::FileTooLarge {
+                    size: total_rows as u64,
+                    limit: MAX_XLSX_ROWS as u64,
+                });
+            }
             let cells: Vec<String> = row
                 .iter()
                 .map(|c| match c {
@@ -243,7 +317,15 @@ fn extract_xlsx(path: &Path, policy: &AttachmentPolicy) -> Result<ExtractedAttac
                 })
                 .collect();
             if cells.iter().any(|c| !c.is_empty()) {
-                lines.push(format!("R{}: {}", r_idx + 1, cells.join("\t")));
+                let line = format!("R{}: {}", r_idx + 1, cells.join("\t"));
+                total_chars = total_chars.saturating_add(line.len());
+                if total_chars > MAX_XLSX_CHARS {
+                    return Err(GateError::FileTooLarge {
+                        size: total_chars as u64,
+                        limit: MAX_XLSX_CHARS as u64,
+                    });
+                }
+                lines.push(line);
             }
         }
 

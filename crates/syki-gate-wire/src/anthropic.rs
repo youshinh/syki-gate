@@ -275,10 +275,7 @@ where
                 }
             }
             Value::Object(map) => {
-                for (k, v) in map.iter_mut() {
-                    if k == "signature" {
-                        continue;
-                    }
+                for (_k, v) in map.iter_mut() {
                     mask_json_leaves(v, vault, mode, overlay, stats, detect).await?;
                 }
             }
@@ -347,11 +344,20 @@ where
                                 if stype == "thinking" || stype == "redacted_thinking" {
                                     continue;
                                 }
-                                if let Some(Value::String(txt)) = item.get_mut("text") {
-                                    mask_string_in_place(txt, vault, mode, overlay, stats, detect)
+                                if stype == "text" {
+                                    if let Some(Value::String(txt)) = item.get_mut("text") {
+                                        mask_string_in_place(txt, vault, mode, overlay, stats, detect)
+                                            .await?;
+                                    }
+                                } else {
+                                    mask_json_leaves(item, vault, mode, overlay, stats, detect)
                                         .await?;
                                 }
                             }
+                        }
+                        Value::Object(_) => {
+                            mask_json_leaves(content, vault, mode, overlay, stats, detect)
+                                .await?;
                         }
                         _ => {}
                     }
@@ -399,6 +405,17 @@ where
             if let Some(Value::String(desc)) = tool.get_mut("description") {
                 mask_string_in_place(desc, vault, mode, &mut overlay, &mut stats, &mut detect)
                     .await?;
+            }
+            if let Some(schema) = tool.get_mut("input_schema") {
+                mask_schema_text_fields(
+                    schema,
+                    vault,
+                    mode,
+                    &mut overlay,
+                    &mut stats,
+                    &mut detect,
+                )
+                .await?;
             }
         }
     }
@@ -449,10 +466,7 @@ fn unmask_json_leaves(val: &mut Value, vault: &mut SessionVault) {
             }
         }
         Value::Object(map) => {
-            for (k, v) in map.iter_mut() {
-                if k == "signature" {
-                    continue;
-                }
+            for (_k, v) in map.iter_mut() {
                 unmask_json_leaves(v, vault);
             }
         }
@@ -491,8 +505,56 @@ pub fn rehydrate_inbound_response(body: &mut Value, vault: &mut SessionVault) {
     }
 }
 
+pub fn has_active_thinking_config(body: &Value) -> bool {
+    match body.get("thinking") {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(map)) => {
+            map.get("type").and_then(|t| t.as_str()) != Some("disabled")
+        }
+        Some(_) => true,
+    }
+}
+
+fn mask_schema_text_fields<'a, F, Fut>(
+    val: &'a mut Value,
+    vault: &'a mut SessionVault,
+    mode: MaskMode,
+    overlay: &'a mut EphemeralOverlay,
+    stats: &'a mut PatchStats,
+    detect: &'a mut F,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<(), WireError>> + Send + 'a>>
+where
+    F: FnMut(String) -> Fut + Send,
+    Fut: Future<Output = Result<Vec<DetectedSpan>, String>> + Send,
+{
+    Box::pin(async move {
+        match val {
+            Value::Object(map) => {
+                for (k, v) in map.iter_mut() {
+                    if matches!(
+                        k.as_str(),
+                        "description" | "title" | "default" | "examples" | "enum"
+                    ) {
+                        mask_json_leaves(v, vault, mode, overlay, stats, detect).await?;
+                    } else {
+                        mask_schema_text_fields(v, vault, mode, overlay, stats, detect).await?;
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr.iter_mut() {
+                    mask_schema_text_fields(item, vault, mode, overlay, stats, detect).await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+}
+
 /// Deterministic rule-based routing for Anthropic requests (Phase 2B-1).
 /// Offloads `body["model"]` to `lightweight_model` ONLY when:
+/// - top-level `thinking` is absent or `"disabled"`
 /// - `tools` is missing, null, or an empty array
 /// - `messages` history contains no `thinking`, `redacted_thinking`, `tool_use`, or `tool_result`
 /// - `max_tokens` is present and `<= max_tokens_limit`
@@ -501,6 +563,10 @@ pub fn apply_lightweight_routing(
     lightweight_model: &str,
     max_tokens_limit: u32,
 ) -> GateAction {
+    if has_active_thinking_config(body) {
+        return GateAction::Forward;
+    }
+
     let tools_empty = match body.get("tools") {
         None | Some(Value::Null) => true,
         Some(Value::Array(arr)) => arr.is_empty(),

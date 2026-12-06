@@ -145,3 +145,54 @@ async fn test_mcp_bridge_notification_silent_stdout_and_eof_exit() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn test_gate_safe_read_rejects_mask_false_and_loopback_validation() {
+    use syki_gate_cli::config::is_loopback_http_url;
+
+    assert!(is_loopback_http_url("http://127.0.0.1:8080/v1/chat/completions"));
+    assert!(is_loopback_http_url("http://localhost:8787"));
+    assert!(is_loopback_http_url("http://[::1]:8080/v1"));
+    assert!(!is_loopback_http_url("https://127.0.0.1:8080/v1"));
+    assert!(!is_loopback_http_url("http://192.168.1.10:8080/v1"));
+    assert!(!is_loopback_http_url("http://evil.example.com"));
+
+    let dir = TempDir::new().unwrap();
+    let allowed_file = dir.path().join("doc.txt");
+    fs::write(&allowed_file, "hello").unwrap();
+
+    let cfg = SykiGateConfig {
+        preset: FilterPreset::Minimal,
+        allowed_roots: vec![dir.path().to_path_buf()],
+        ..Default::default()
+    };
+    let token = "tok-safe-read-test";
+    let (port, handle) = spawn_test_server(cfg, token).await;
+    let base = format!("http://127.0.0.1:{port}");
+
+    tokio::task::spawn_blocking(move || {
+        let req_bad = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "gate_safe_read",
+                "arguments": {
+                    "path": allowed_file.to_string_lossy(),
+                    "mask": false
+                }
+            }
+        });
+        let r = ureq::post(&format!("{base}/mcp"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("Content-Type", "application/json")
+            .send_string(&req_bad.to_string())
+            .unwrap();
+        let v: Value = serde_json::from_str(&r.into_string().unwrap()).unwrap();
+        assert_eq!(v["error"]["code"], -32602);
+    })
+    .await
+    .unwrap();
+
+    handle.abort();
+}

@@ -1,12 +1,18 @@
+use crate::anthropic::has_active_thinking_config;
 use serde_json::{json, Map, Value};
 use syki_filter_core::layer0_secret::detect_layer0_spans;
 
 /// Strictly check whether an Anthropic `/v1/messages` request is pure-text eligible
 /// for local OpenAI-compatible offloading:
+/// - top-level `thinking` must be absent or `"disabled"`
 /// - `tools` must be absent, null, or an empty array
-/// - `system` and `messages` must contain ONLY text (no `thinking`, `redacted_thinking`,
+/// - `system` (may be null) and `messages` must contain ONLY text (no `thinking`, `redacted_thinking`,
 ///   `tool_use`, `tool_result`, `image`, `document`, or unknown block types)
 pub fn is_pure_text_offload_eligible(body: &Value) -> bool {
+    if has_active_thinking_config(body) {
+        return false;
+    }
+
     let tools_empty = match body.get("tools") {
         None | Some(Value::Null) => true,
         Some(Value::Array(arr)) => arr.is_empty(),
@@ -16,9 +22,12 @@ pub fn is_pure_text_offload_eligible(body: &Value) -> bool {
         return false;
     }
 
-    if let Some(sys) = body.get("system") {
-        if !is_pure_text_value(sys) {
-            return false;
+    match body.get("system") {
+        None | Some(Value::Null) => {}
+        Some(sys) => {
+            if !is_pure_text_value(sys) {
+                return false;
+            }
         }
     }
 
@@ -218,10 +227,20 @@ pub fn normalize_local_error_response(status: u16, raw_body: &[u8]) -> Value {
         String::from_utf8_lossy(raw_body).chars().take(256).collect()
     };
 
+    let err_type = match status {
+        400 => "invalid_request_error",
+        401 => "authentication_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        429 => "rate_limit_error",
+        529 => "overloaded_error",
+        _ => "api_error",
+    };
+
     json!({
         "type": "error",
         "error": {
-            "type": "api_error",
+            "type": err_type,
             "message": format!("Local upstream error (HTTP {status}): {msg}")
         }
     })
@@ -332,6 +351,25 @@ impl OpenAiToAnthropicSse {
             return;
         };
 
+        if let Some(err_obj) = v.get("error") {
+            let err_msg = err_obj
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("Local upstream stream error");
+            out.push(format_sse(
+                "error",
+                &json!({
+                    "type": "error",
+                    "error": {
+                        "type": "api_error",
+                        "message": err_msg
+                    }
+                }),
+            ));
+            self.finished = true;
+            return;
+        }
+
         if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
             self.msg_id = id.to_string();
         }
@@ -427,6 +465,7 @@ impl OpenAiToAnthropicSse {
                     "stop_sequence": null
                 },
                 "usage": {
+                    "input_tokens": self.input_tokens,
                     "output_tokens": self.output_tokens
                 }
             }),

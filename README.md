@@ -11,7 +11,7 @@ Pseudonymizes sensitive entities on-device before requests leave `127.0.0.1`, an
 
 - **Layer 0** — Secrets (`apikey`, `token`, URL userinfo): blocked (`403`) or irreversibly stripped.
 - **Layer 1** — Deterministic rules: custom dictionary, email, phone, address, ID, financial amounts.
-- **Layer 2** — Local ONNX NER (`syki-filter`, `ort` + `tokenizers`): contextual `ORG`, `PER`, `LOC`, `ID`.
+- **Layer 2** — Local ONNX NER (`syki-filter`, `ort` + `tokenizers`): contextual `ORG`, `PER`, `ADDR`, `ID`.
 - **Session Vault** — Per-session bijective mapping (`Zeroizing<String>`) with real-time SSE rehydration.
 - **One-way Ratchet** — Sessions offloaded to a local OpenAI-compatible server are locked local-only.
 
@@ -35,11 +35,13 @@ Copy-Item syki-gate.example.toml syki-gate.toml
 
 **MCP (`mcp_config.json`)**
 
+Ensure `syki-gate serve` is running before connecting an MCP client.
+
 ```json
 {
   "mcpServers": {
     "syki-gate": {
-      "command": "C:\\Users\\yoush\\Documents\\syki-gate\\target\\release\\syki-gate.exe",
+      "command": "<path-to-syki-gate>\\target\\release\\syki-gate.exe",
       "args": ["mcp"]
     }
   }

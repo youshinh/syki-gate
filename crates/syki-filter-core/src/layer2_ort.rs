@@ -5,9 +5,10 @@ use ort::value::Tensor;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use tokenizers::Tokenizer;
 
 pub const DEFAULT_TAU: f32 = 0.50;
@@ -149,48 +150,79 @@ impl PiiEngine {
                 }
             }
         } else {
-            let step = MAX_SEQ_LEN.saturating_sub(STRIDE).max(1);
-            let mut span_acc: HashMap<(usize, usize), (Vec<f32>, f32)> = HashMap::new();
-            let mut ordered_keys: Vec<(usize, usize)> = Vec::new();
+            // Token-index keyed sliding window with [CLS]/[SEP] re-attachment per window
+            let has_special_ends = total_len >= 3
+                && all_offsets[0] == (0, 0)
+                && all_offsets[total_len - 1] == (0, 0);
+            let core_range = if has_special_ends {
+                1..(total_len - 1)
+            } else {
+                0..total_len
+            };
+            let core_max = if has_special_ends {
+                MAX_SEQ_LEN.saturating_sub(2).max(1)
+            } else {
+                MAX_SEQ_LEN
+            };
+            let step = core_max.saturating_sub(STRIDE).max(1);
+            let mut span_acc: HashMap<usize, (Vec<f32>, f32)> = HashMap::new();
 
-            let mut start_idx = 0usize;
-            while start_idx < total_len {
-                let end_idx = (start_idx + MAX_SEQ_LEN).min(total_len);
-                let win_ids = &all_ids[start_idx..end_idx];
-                let win_mask = &all_mask[start_idx..end_idx];
-                let win_offsets = &all_offsets[start_idx..end_idx];
-                let logits = run_window_logits(&mut self.session, win_ids, win_mask)?;
-                let center = win_ids.len() as f32 / 2.0;
+            let mut start_idx = core_range.start;
+            while start_idx < core_range.end {
+                let end_idx = (start_idx + core_max).min(core_range.end);
+                let mut win_ids = Vec::with_capacity((end_idx - start_idx) + 2);
+                let mut win_mask = Vec::with_capacity((end_idx - start_idx) + 2);
+                if has_special_ends {
+                    win_ids.push(all_ids[0]);
+                    win_mask.push(all_mask[0]);
+                }
+                win_ids.extend_from_slice(&all_ids[start_idx..end_idx]);
+                win_mask.extend_from_slice(&all_mask[start_idx..end_idx]);
+                if has_special_ends {
+                    win_ids.push(all_ids[total_len - 1]);
+                    win_mask.push(all_mask[total_len - 1]);
+                }
 
-                for (i, &(s, e)) in win_offsets.iter().enumerate() {
+                let logits = run_window_logits(&mut self.session, &win_ids, &win_mask)?;
+                let core_offset = if has_special_ends { 1 } else { 0 };
+                let core_len = end_idx - start_idx;
+                let center = core_len as f32 / 2.0;
+
+                for local_i in 0..core_len {
+                    let global_i = start_idx + local_i;
+                    let (s, e) = all_offsets[global_i];
                     if e <= s {
                         continue;
                     }
-                    let dist = (i as f32 - center).abs();
+                    let dist = (local_i as f32 - center).abs();
                     let weight = (1.0 - dist / center.max(1.0)).max(0.1);
-                    let key = (s, e);
-                    if let Some((acc_l, acc_w)) = span_acc.get_mut(&key) {
-                        for (a, &b) in acc_l.iter_mut().zip(logits[i].iter()) {
+                    let logit_row = &logits[core_offset + local_i];
+                    if logit_row.iter().any(|v| !v.is_finite()) {
+                        continue;
+                    }
+                    if let Some((acc_l, acc_w)) = span_acc.get_mut(&global_i) {
+                        for (a, &b) in acc_l.iter_mut().zip(logit_row.iter()) {
                             *a += b * weight;
                         }
                         *acc_w += weight;
                     } else {
-                        ordered_keys.push(key);
-                        let weighted: Vec<f32> = logits[i].iter().map(|&v| v * weight).collect();
-                        span_acc.insert(key, (weighted, weight));
+                        let weighted: Vec<f32> = logit_row.iter().map(|&v| v * weight).collect();
+                        span_acc.insert(global_i, (weighted, weight));
                     }
                 }
-                if end_idx == total_len {
+                if end_idx == core_range.end {
                     break;
                 }
                 start_idx += step;
             }
 
-            ordered_keys.sort_unstable();
-            for key in ordered_keys {
-                if let Some((acc_l, acc_w)) = span_acc.remove(&key) {
+            let mut ordered_indices: Vec<usize> = span_acc.keys().copied().collect();
+            ordered_indices.sort_unstable();
+            for global_i in ordered_indices {
+                if let Some((acc_l, acc_w)) = span_acc.remove(&global_i) {
                     let avg: Vec<f32> = acc_l.into_iter().map(|v| v / acc_w).collect();
-                    token_probs.push((key.0, key.1, softmax_slice(&avg)));
+                    let (s, e) = all_offsets[global_i];
+                    token_probs.push((s, e, softmax_slice(&avg)));
                 }
             }
         }
@@ -199,8 +231,8 @@ impl PiiEngine {
         let mut non_o_scores = Vec::with_capacity(token_probs.len());
         for (_, _, probs) in &token_probs {
             let s_non_o = 1.0 - probs[0];
-            non_o_scores.push(s_non_o);
-            if s_non_o < self.tau {
+            non_o_scores.push(if s_non_o.is_finite() { s_non_o } else { 0.0 });
+            if !s_non_o.is_finite() || s_non_o < self.tau {
                 raw_tags.push("O".to_string());
             } else {
                 let best_id = (1..ID2LABEL.len())
@@ -294,36 +326,63 @@ impl PiiEngine {
 }
 
 fn init_ort_env(ort_lib_path: Option<&Path>) -> Result<Environment, FilterError> {
-    static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
-    let res = ORT_ENV.get_or_init(|| {
-        if let Some(p) = ort_lib_path {
-            ort::init_from(p)
-                .map_err(|e| format!("init_from {}: {e}", p.display()))?
-                .build()
-                .map_err(|e| format!("env build: {e}"))
-        } else {
-            ort::init().build().map_err(|e| format!("env init: {e}"))
-        }
-    });
-    res.clone().map_err(FilterError::Ort)
+    static ORT_ENV: Mutex<Option<Environment>> = Mutex::new(None);
+    let mut guard = ORT_ENV
+        .lock()
+        .map_err(|_| FilterError::Ort("ORT_ENV mutex poisoned".to_string()))?;
+    if let Some(ref env) = *guard {
+        return Ok(env.clone());
+    }
+    let env = if let Some(p) = ort_lib_path {
+        ort::init_from(p)
+            .map_err(|e| FilterError::Ort(format!("init_from {}: {e}", p.display())))?
+            .build()
+            .map_err(|e| FilterError::Ort(format!("env build: {e}")))?
+    } else {
+        ort::init()
+            .build()
+            .map_err(|e| FilterError::Ort(format!("env init: {e}")))?
+    };
+    *guard = Some(env.clone());
+    Ok(env)
 }
 
 pub fn sha256_file(path: &Path) -> Result<String, FilterError> {
-    let bytes =
-        fs::read(path).map_err(|e| FilterError::Io(format!("read {}: {e}", path.display())))?;
+    let f = File::open(path)
+        .map_err(|e| FilterError::Io(format!("open {}: {e}", path.display())))?;
+    let mut reader = BufReader::new(f);
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| FilterError::Io(format!("read {}: {e}", path.display())))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
     Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn softmax_slice(logits: &[f32]) -> Vec<f32> {
+    if logits.is_empty() || logits.iter().any(|v| !v.is_finite()) {
+        let mut fallback = vec![0.0; logits.len()];
+        if !fallback.is_empty() {
+            fallback[0] = 1.0; // Fail-safe to "O"
+        }
+        return fallback;
+    }
     let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut exps: Vec<f32> = logits.iter().map(|&v| (v - max_v).exp()).collect();
     let sum: f32 = exps.iter().sum();
-    if sum > 0.0 {
+    if sum > 0.0 && sum.is_finite() {
         for v in &mut exps {
             *v /= sum;
         }
+    } else if !exps.is_empty() {
+        exps.fill(0.0);
+        exps[0] = 1.0;
     }
     exps
 }

@@ -46,14 +46,38 @@ impl Default for RoutingConfig {
     }
 }
 
+pub fn is_loopback_http_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    match parsed.host_str() {
+        Some("127.0.0.1") | Some("localhost") | Some("::1") | Some("[::1]") => true,
+        _ => false,
+    }
+}
+
 impl RoutingConfig {
-    pub fn effective_local_openai_url(&self) -> Option<String> {
-        if let Ok(env_url) = std::env::var("SYKI_LOCAL_OPENAI_URL") {
+    pub fn effective_local_openai_url(&self) -> Result<Option<String>, String> {
+        let raw = if let Ok(env_url) = std::env::var("SYKI_LOCAL_OPENAI_URL") {
             if !env_url.trim().is_empty() {
-                return Some(env_url);
+                Some(env_url)
+            } else {
+                self.local_openai_url.clone()
+            }
+        } else {
+            self.local_openai_url.clone()
+        };
+        if let Some(ref u) = raw {
+            if !is_loopback_http_url(u) {
+                return Err(format!(
+                    "Refusing non-loopback local_openai_url (Fail-Closed): {u}"
+                ));
             }
         }
-        self.local_openai_url.clone()
+        Ok(raw)
     }
 }
 
@@ -168,14 +192,31 @@ impl Default for SykiGateConfig {
 }
 
 impl SykiGateConfig {
+    /// Load configuration from explicit `--config` path, or auto-discover from
+    /// executable directory / user config directory (never unconditionally from CWD).
     pub fn load_or_default(path: Option<&Path>) -> Result<Self, String> {
         let resolved = match path {
             Some(p) => p.to_path_buf(),
             None => {
-                let auto = Path::new("syki-gate.toml");
-                if auto.is_file() {
-                    eprintln!("[syki-gate] Auto-loaded config: {}", auto.display());
-                    auto.to_path_buf()
+                let mut candidates = Vec::new();
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(dir) = exe.parent() {
+                        candidates.push(dir.join("syki-gate.toml"));
+                    }
+                }
+                if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                    if !local.trim().is_empty() {
+                        candidates.push(PathBuf::from(local).join("syki-gate").join("syki-gate.toml"));
+                    }
+                }
+                if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+                    if !xdg.trim().is_empty() {
+                        candidates.push(PathBuf::from(xdg).join("syki-gate").join("syki-gate.toml"));
+                    }
+                }
+                if let Some(found) = candidates.into_iter().find(|c| c.is_file()) {
+                    eprintln!("[syki-gate] Auto-loaded config: {}", found.display());
+                    found
                 } else {
                     return Ok(Self::default());
                 }
