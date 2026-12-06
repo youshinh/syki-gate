@@ -1161,3 +1161,88 @@ async fn test_11_p0_p1_ratchet_bypass_schema_thinking_and_sse_error() {
     oai_h.abort();
     cloud_h.abort();
 }
+
+#[tokio::test]
+async fn test_dynamic_mode_bypass_pii_keeps_layer0_403() {
+    let (up_url, up_st, up_h) = spawn_mock_upstream().await;
+    let dict = vec![DictEntry {
+        term: "株式会社アルファ".into(),
+        category: Category::Org,
+    }];
+    let (proxy_url, proxy_h) = spawn_proxy_server(up_url, dict).await;
+    let client = reqwest::Client::new();
+
+    // 1. Switch sess-dyn to bypass_pii via POST /v1/mode
+    let m_res = client
+        .post(format!("{proxy_url}/v1/mode"))
+        .header("Authorization", "Bearer proxy-tok")
+        .header("X-Syki-Session", "sess-dyn")
+        .json(&json!({ "mode": "bypass_pii" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(m_res.status(), 200);
+
+    // 2. Non-secret PII passes through unmasked in bypass_pii
+    let r1 = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("X-Syki-Session", "sess-dyn")
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 256,
+            "messages": [{ "role": "user", "content": "株式会社アルファの件" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    {
+        let rec = up_st.recorded.lock().unwrap().pop().unwrap();
+        assert_eq!(rec.json_body["messages"][0]["content"], "株式会社アルファの件");
+    }
+
+    // 3. Layer 0 secret MUST STILL BE BLOCKED 403 even in bypass_pii
+    let r_secret = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("X-Syki-Session", "sess-dyn")
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 256,
+            "messages": [{ "role": "user", "content": "token=ghp_1234567890abcdef1234567890abcdef1234" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_secret.status(), 403);
+
+    // 4. Reset to default -> PII masking resumes
+    let m_reset = client
+        .post(format!("{proxy_url}/v1/mode"))
+        .header("Authorization", "Bearer proxy-tok")
+        .header("X-Syki-Session", "sess-dyn")
+        .json(&json!({ "mode": "default" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(m_reset.status(), 200);
+
+    let r2 = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("X-Syki-Session", "sess-dyn")
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 256,
+            "messages": [{ "role": "user", "content": "株式会社アルファの件" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    {
+        let rec = up_st.recorded.lock().unwrap().pop().unwrap();
+        assert_eq!(rec.json_body["messages"][0]["content"], "[[ORG_A]]の件");
+    }
+
+    proxy_h.abort();
+    up_h.abort();
+}

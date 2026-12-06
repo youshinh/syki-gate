@@ -84,6 +84,7 @@ export function normalizeEvent(raw) {
       route_model: typeof raw.route_model === 'string' ? raw.route_model : null,
       blocked_reason: typeof raw.blocked_reason === 'string' ? raw.blocked_reason : null,
       local_only_locked: Boolean(raw.local_only_locked),
+      mode: typeof raw.mode === 'string' ? raw.mode : null,
     };
   } catch (_) {
     return null;
@@ -95,6 +96,7 @@ export function createGateState() {
     connected: false,
     layer2Ready: false,
     localOnlyLocked: false,
+    mode: null,
     paneOpen: false,
     lastEvent: null,
     history: [],
@@ -112,11 +114,17 @@ export function applyRecentEvents(state, rawEvents) {
       if (ev.local_only_locked) {
         state.localOnlyLocked = true;
       }
+      if (!state.mode && ev.mode) {
+        state.mode = ev.mode;
+      }
     }
     if (normalized.length >= MAX_HISTORY) break;
   }
   state.history = normalized;
   state.lastEvent = normalized.length > 0 ? normalized[0] : null;
+  if (state.lastEvent && state.lastEvent.mode) {
+    state.mode = state.lastEvent.mode;
+  }
   return state;
 }
 
@@ -168,16 +176,100 @@ export function buildAbovePromptModel(state) {
   }
 
   const pills = last ? formatCategoryPills(last.categories) : [];
+  const isBypass = state.mode === 'bypass_pii';
   return {
-    tone: state.localOnlyLocked ? 'warning' : 'active',
-    color: state.localOnlyLocked ? '#f59e0b' : '#10b981',
-    badge: 'syki::gate ON',
+    tone: isBypass || state.localOnlyLocked ? 'warning' : 'active',
+    color: isBypass || state.localOnlyLocked ? '#f59e0b' : '#10b981',
+    badge: isBypass ? 'syki::gate PII-OFF (L0 ON)' : 'syki::gate ON',
+    mode: state.mode || null,
     pills,
     routeModel: last ? last.route_model : null,
     localOnlyLocked: state.localOnlyLocked,
     blockedReason: null,
     hitCount: last ? last.hit_count : 0,
   };
+}
+
+export function parseModeCommandArgs(e) {
+  try {
+    if (!e || typeof e !== 'object') return null;
+    const raw =
+      typeof e.args === 'string'
+        ? e.args
+        : typeof e.rawArgs === 'string'
+          ? e.rawArgs
+          : Array.isArray(e.argv)
+            ? e.argv.join(' ')
+            : typeof e.text === 'string'
+              ? e.text
+              : '';
+    const tokens = raw.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return null;
+    const candidate = tokens[0] === 'mode' && tokens[1] ? tokens[1] : tokens[0];
+    if (candidate === 'off' || candidate === 'bypass' || candidate === 'bypass_pii') {
+      return 'bypass_pii';
+    }
+    if (candidate === 'on' || candidate === 'default' || candidate === 'reset') {
+      return 'default';
+    }
+    if (candidate === 'strict' || candidate === 'standard' || candidate === 'minimal') {
+      return candidate;
+    }
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+export async function setSessionMode($, state, baseUrl, tokenPath, mode, sessionId) {
+  try {
+    if (!$ || !$.http || typeof $.http.fetch !== 'function' || !mode) return false;
+    if (!state.cachedToken) {
+      state.cachedToken = await readSessionToken($, tokenPath);
+    }
+    if (!state.cachedToken) return false;
+
+    const makeHeaders = (tok) => {
+      const h = {
+        Authorization: `Bearer ${tok}`,
+        'Content-Type': 'application/json',
+      };
+      if (typeof sessionId === 'string' && sessionId.trim()) {
+        h['X-Syki-Session'] = sessionId.trim();
+      }
+      return h;
+    };
+
+    let resp = await $.http.fetch(`${baseUrl}/v1/mode`, {
+      method: 'POST',
+      headers: makeHeaders(state.cachedToken),
+      body: JSON.stringify({ mode }),
+    });
+
+    if (resp && resp.status === 401) {
+      state.cachedToken = await readSessionToken($, tokenPath);
+      if (!state.cachedToken) return false;
+      resp = await $.http.fetch(`${baseUrl}/v1/mode`, {
+        method: 'POST',
+        headers: makeHeaders(state.cachedToken),
+        body: JSON.stringify({ mode }),
+      });
+    }
+
+    if (!resp || !resp.ok) return false;
+    const data = await resp.json().catch(() => null);
+    if (data && typeof data.mode === 'string') {
+      state.mode = data.mode;
+    } else {
+      state.mode = mode === 'default' ? null : mode;
+    }
+    if (data && data.local_only_locked) {
+      state.localOnlyLocked = true;
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 export async function pollOnce($, state, baseUrl, tokenPath) {
@@ -192,6 +284,9 @@ export async function pollOnce($, state, baseUrl, tokenPath) {
     const healthJson = await healthResp.json().catch(() => null);
     state.connected = true;
     state.layer2Ready = Boolean(healthJson && healthJson.layer2_ready);
+    if (!state.mode && healthJson && typeof healthJson.preset === 'string') {
+      state.mode = healthJson.preset;
+    }
 
     if (!state.cachedToken) {
       state.cachedToken = await readSessionToken($, tokenPath);
@@ -254,17 +349,17 @@ export function register(on, options) {
     if (typeof on !== 'function') return { state };
 
     on('session.start', async ($, e, next) => {
+      const tokenPath = resolveTokenPath($, options);
       try {
         if ($ && $.command && typeof $.command.register === 'function') {
           await $.command
             .register({
               name: 'syki-gate',
-              description: 'Toggle syki::gate recent events pane',
+              description: 'Toggle syki::gate pane or switch mode (/syki-gate mode <strict|standard|minimal|off|on>)',
             })
             .catch(() => {});
         }
 
-        const tokenPath = resolveTokenPath($, options);
         await pollOnce($, state, baseUrl, tokenPath);
         invalidateUi($);
 
@@ -280,8 +375,16 @@ export function register(on, options) {
       return typeof next === 'function' ? next(e) : undefined;
     });
 
-    on('command.run', { command: 'syki-gate' }, async ($) => {
+    on('command.run', { command: 'syki-gate' }, async ($, e) => {
       try {
+        const targetMode = parseModeCommandArgs(e);
+        const tokenPath = resolveTokenPath($, options);
+        if (targetMode) {
+          await setSessionMode($, state, baseUrl, tokenPath, targetMode, e && e.sessionId);
+          await pollOnce($, state, baseUrl, tokenPath);
+          invalidateUi($);
+          return;
+        }
         state.paneOpen = !state.paneOpen;
         if (state.paneOpen && $ && $.ui && typeof $.ui.open === 'function') {
           await $.ui
@@ -297,6 +400,9 @@ export function register(on, options) {
         const { Box, Text } = $.ui.resolve(e);
         const m = buildAbovePromptModel(state);
         const children = [Text({ color: m.color, bold: true }, m.badge)];
+        if (m.mode && m.mode !== 'bypass_pii') {
+          children.push(Text({ color: '#9ca3af' }, `[${m.mode}]`));
+        }
         for (const pill of m.pills) {
           children.push(Text({ color: pill.color }, `[${pill.label}]`));
         }

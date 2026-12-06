@@ -6,6 +6,38 @@ use syki_filter_core::placeholder::{
 use syki_filter_core::{Category, DetectedSpan};
 use zeroize::Zeroizing;
 
+/// Per-session protection mode override.
+/// Note: Even in `BypassPii`, Layer 0 (secret detection/blocking) and the one-way
+/// `local_only_locked` ratchet remain enforced (Fail-Closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionMode {
+    Minimal,
+    Standard,
+    Strict,
+    BypassPii,
+}
+
+impl SessionMode {
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "minimal" => Some(Self::Minimal),
+            "standard" => Some(Self::Standard),
+            "strict" => Some(Self::Strict),
+            "bypass_pii" | "bypass" | "off" => Some(Self::BypassPii),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Standard => "standard",
+            Self::Strict => "strict",
+            Self::BypassPii => "bypass_pii",
+        }
+    }
+}
+
 /// Append-only 1-to-1 bijective vault for a single session.
 /// Secrets are stored wrapped in `Zeroizing<String>` so they are wiped on drop/eviction.
 pub struct SessionVault {
@@ -20,6 +52,8 @@ pub struct SessionVault {
     /// One-way ratchet: once a session sends unmasked plaintext to a local LLM,
     /// it can never be forwarded to cloud upstreams for the rest of the session.
     local_only_locked: bool,
+    /// Optional per-session protection mode override.
+    mode_override: Option<SessionMode>,
 }
 
 impl SessionVault {
@@ -32,7 +66,17 @@ impl SessionVault {
             used_tokens: HashSet::new(),
             last_access: Instant::now(),
             local_only_locked: false,
+            mode_override: None,
         }
+    }
+
+    pub fn mode(&self) -> Option<SessionMode> {
+        self.mode_override
+    }
+
+    pub fn set_mode(&mut self, mode: Option<SessionMode>) {
+        self.touch();
+        self.mode_override = mode;
     }
 
     pub fn is_local_only_locked(&self) -> bool {
@@ -305,5 +349,9 @@ impl VaultStore {
 
     pub fn active_sessions(&self) -> usize {
         self.vaults.len()
+    }
+
+    pub fn session_mode(&self, session_id: &str) -> Option<SessionMode> {
+        self.vaults.get(session_id).and_then(|v| v.mode())
     }
 }

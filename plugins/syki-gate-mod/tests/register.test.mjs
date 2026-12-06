@@ -6,6 +6,7 @@ import {
   buildAbovePromptModel,
   createGateState,
   normalizeEvent,
+  parseModeCommandArgs,
   pollOnce,
   register,
   resolveTokenPath,
@@ -232,6 +233,62 @@ test('fail-safe fallback when serve is down or ui.resolve throws', async () => {
   const aboveHandler = h.findHandler('ui.render', { component: 'AbovePrompt' });
   const fb = aboveHandler.fn(h.$, { component: 'AbovePrompt' }, () => 'safe-fallback');
   assert.equal(fb, 'safe-fallback');
+
+  modHandle.stop();
+});
+
+test('/syki-gate mode command switches mode via POST /v1/mode and updates AbovePrompt', async () => {
+  assert.equal(parseModeCommandArgs({ args: 'mode off' }), 'bypass_pii');
+  assert.equal(parseModeCommandArgs({ args: 'on' }), 'default');
+  assert.equal(parseModeCommandArgs({ argv: ['strict'] }), 'strict');
+  assert.equal(parseModeCommandArgs({}), null);
+
+  const tokPath = 'C:\\Users\\u\\AppData\\Local\\syki-gate\\session.token';
+  const posted = [];
+  let serverMode = 'standard';
+
+  const h = makeMockHarness({
+    env: { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local' },
+    files: { [tokPath]: 'tok-123' },
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/health')) {
+        return { ok: true, status: 200, json: async () => ({ status: 'ok', layer2_ready: false, preset: 'standard' }) };
+      }
+      if (url.endsWith('/v1/mode')) {
+        const body = JSON.parse(init.body);
+        posted.push({ auth: init.headers.Authorization, session: init.headers['X-Syki-Session'], body });
+        serverMode = body.mode === 'default' ? 'standard' : body.mode;
+        return { ok: true, status: 200, json: async () => ({ status: 'ok', mode: serverMode }) };
+      }
+      if (url.endsWith('/v1/events/recent')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            events: [{ ts: 1796570002, tool: 'set_mode', hit_count: 0, categories: [], mode: serverMode }],
+          }),
+        };
+      }
+      return { ok: false, status: 404 };
+    },
+  });
+
+  const modHandle = register(h.on);
+  const startHandler = h.findHandler('session.start');
+  await startHandler.fn(h.$, { sessionId: 's-cmd' }, () => {});
+
+  const cmdHandler = h.findHandler('command.run', { command: 'syki-gate' });
+  await cmdHandler.fn(h.$, { args: 'mode off', sessionId: 's-cmd' });
+
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].body.mode, 'bypass_pii');
+  assert.equal(posted[0].session, 's-cmd');
+  assert.equal(modHandle.state.mode, 'bypass_pii');
+
+  const aboveHandler = h.findHandler('ui.render', { component: 'AbovePrompt' });
+  const tree = aboveHandler.fn(h.$, { component: 'AbovePrompt' }, () => null);
+  const texts = tree.children.map((c) => c.text);
+  assert.ok(texts.includes('syki::gate PII-OFF (L0 ON)'));
 
   modHandle.stop();
 });

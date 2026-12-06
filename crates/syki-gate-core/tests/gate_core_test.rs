@@ -2,7 +2,7 @@ use std::time::Duration;
 use syki_filter_core::placeholder::PlaceholderFormat;
 use syki_filter_core::{Category, DetectedSpan, EnabledGroups, Layer};
 use syki_gate_core::cache::SpanCache;
-use syki_gate_core::vault::VaultStore;
+use syki_gate_core::vault::{SessionMode, VaultStore};
 
 #[test]
 fn test_vault_bijective_per_session_and_lru_ttl() {
@@ -116,4 +116,23 @@ fn test_vault_lock_ledger_survives_lru_eviction() {
     assert!(store.is_session_local_only_locked("sess-locked"));
     let recreated = store.get_or_create_mut("sess-locked");
     assert!(recreated.is_local_only_locked());
+}
+
+#[test]
+fn test_session_mode_override() {
+    assert_eq!(SessionMode::from_str_opt("minimal"), Some(SessionMode::Minimal));
+    assert_eq!(SessionMode::from_str_opt("standard"), Some(SessionMode::Standard));
+    assert_eq!(SessionMode::from_str_opt("strict"), Some(SessionMode::Strict));
+    assert_eq!(SessionMode::from_str_opt("bypass_pii"), Some(SessionMode::BypassPii));
+    assert_eq!(SessionMode::from_str_opt("off"), Some(SessionMode::BypassPii));
+    assert_eq!(SessionMode::from_str_opt("invalid"), None);
+
+    let mut store = VaultStore::new(4, Duration::from_secs(60), PlaceholderFormat::default());
+    assert_eq!(store.session_mode("s1"), None);
+
+    store.get_or_create_mut("s1").set_mode(Some(SessionMode::BypassPii));
+    assert_eq!(store.session_mode("s1"), Some(SessionMode::BypassPii));
+
+    store.get_or_create_mut("s1").set_mode(None);
+    assert_eq!(store.session_mode("s1"), None);
 }

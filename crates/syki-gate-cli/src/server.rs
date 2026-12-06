@@ -23,7 +23,7 @@ use syki_gate_core::attachment::{AttachmentExtractor, AttachmentPolicy};
 use syki_gate_core::cache::SpanCache;
 use syki_gate_core::ir::{GateAction, RouteTarget};
 use syki_gate_core::sse_rehydrate::SseRehydrator;
-use syki_gate_core::vault::VaultStore;
+use syki_gate_core::vault::{SessionMode, VaultStore};
 use syki_gate_engines::extractors::SafeAttachmentExtractor;
 use syki_gate_engines::worker::PiiWorkerHandle;
 use syki_gate_wire::anthropic::{
@@ -168,6 +168,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/mcp", post(handle_mcp))
         .route("/v1/events", get(handle_events))
         .route("/v1/events/recent", get(handle_events_recent))
+        .route("/v1/mode", post(handle_set_mode))
         .route("/v1/messages", post(handle_anthropic_messages))
         .route("/v1/messages/count_tokens", post(handle_anthropic_count_tokens))
         .layer(middleware::from_fn_with_state(state.clone(), host_origin_guard))
@@ -263,24 +264,144 @@ fn emit_event_meta(
     let _ = state.events_tx.send(event_val.to_string());
 }
 
-fn parse_preset(val: Option<&Value>, default_preset: FilterPreset) -> EnabledGroups {
-    let preset = match val.and_then(|v| v.as_str()) {
-        Some("minimal") => FilterPreset::Minimal,
-        Some("standard") => FilterPreset::Standard,
-        Some("strict") => FilterPreset::Strict,
-        _ => default_preset,
+fn preset_as_str(preset: FilterPreset) -> &'static str {
+    match preset {
+        FilterPreset::Minimal => "minimal",
+        FilterPreset::Standard => "standard",
+        FilterPreset::Strict => "strict",
+    }
+}
+
+fn resolve_effective_mode(
+    explicit_preset: Option<&Value>,
+    session_mode: Option<SessionMode>,
+    default_preset: FilterPreset,
+) -> (Option<EnabledGroups>, &'static str) {
+    if let Some(s) = explicit_preset.and_then(|v| v.as_str()) {
+        let p = match s {
+            "minimal" => FilterPreset::Minimal,
+            "standard" => FilterPreset::Standard,
+            "strict" => FilterPreset::Strict,
+            _ => default_preset,
+        };
+        return (Some(EnabledGroups::from_preset(p)), preset_as_str(p));
+    }
+    match session_mode {
+        Some(SessionMode::Minimal) => (Some(EnabledGroups::from_preset(FilterPreset::Minimal)), "minimal"),
+        Some(SessionMode::Standard) => (Some(EnabledGroups::from_preset(FilterPreset::Standard)), "standard"),
+        Some(SessionMode::Strict) => (Some(EnabledGroups::from_preset(FilterPreset::Strict)), "strict"),
+        Some(SessionMode::BypassPii) => (None, "bypass_pii"),
+        None => (
+            Some(EnabledGroups::from_preset(default_preset)),
+            preset_as_str(default_preset),
+        ),
+    }
+}
+
+async fn handle_set_mode(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_bearer(&headers, &state.session_token) {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+
+    let session_id = headers
+        .get("X-Syki-Session")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string();
+
+    let mode_raw = match body.get("mode").and_then(|v| v.as_str()) {
+        Some(m) => m.trim(),
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Missing 'mode' field" })),
+            )
+                .into_response();
+        }
     };
-    EnabledGroups::from_preset(preset)
+
+    let (new_mode, effective_str) = if mode_raw.eq_ignore_ascii_case("default")
+        || mode_raw.eq_ignore_ascii_case("reset")
+    {
+        (None, preset_as_str(state.config.preset))
+    } else if let Some(sm) = SessionMode::from_str_opt(mode_raw) {
+        (Some(sm), sm.as_str())
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid mode. Expected: strict, standard, minimal, bypass_pii, or default" })),
+        )
+            .into_response();
+    };
+
+    let local_locked = {
+        let mut vaults = state.vaults.lock().await;
+        let locked = vaults.is_session_local_only_locked(&session_id);
+        vaults.get_or_create_mut(&session_id).set_mode(new_mode);
+        locked
+    };
+
+    emit_mode_event(&state, "set_mode", effective_str, local_locked);
+
+    Json(json!({
+        "status": "ok",
+        "session_id": session_id,
+        "mode": effective_str,
+        "layer0_enforced": true,
+        "local_only_locked": local_locked,
+    }))
+    .into_response()
+}
+
+fn emit_mode_event(
+    state: &AppState,
+    tool: &str,
+    mode: &str,
+    local_only_locked: bool,
+) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut obj = serde_json::Map::new();
+    obj.insert("ts".to_string(), json!(ts));
+    obj.insert("tool".to_string(), json!(tool));
+    obj.insert("hit_count".to_string(), json!(0));
+    obj.insert("categories".to_string(), json!([]));
+    obj.insert("mode".to_string(), json!(mode));
+    if local_only_locked {
+        obj.insert("local_only_locked".to_string(), json!(true));
+    }
+    let event_val = Value::Object(obj);
+    if let Ok(mut q) = state.recent_events.lock() {
+        q.push_front(event_val.clone());
+        while q.len() > MAX_RECENT_EVENTS {
+            q.pop_back();
+        }
+    }
+    let _ = state.events_tx.send(event_val.to_string());
 }
 
 async fn detect_all_spans(
     state: &AppState,
     text: &str,
-    enabled: EnabledGroups,
+    enabled: Option<EnabledGroups>,
 ) -> Result<Vec<DetectedSpan>, String> {
     if text.is_empty() {
         return Ok(Vec::new());
     }
+
+    let Some(enabled) = enabled else {
+        // BypassPii mode: skip Layer 1 & Layer 2, but ALWAYS enforce Layer 0 secret detection.
+        let all_spans = detect_layer0_spans(text);
+        return merge_spans(text, all_spans).map_err(|e| format!("Span merge error: {e}"));
+    };
 
     let cache_key = {
         let mut c = state.cache.lock().map_err(|_| "cache mutex poisoned".to_string())?;
@@ -430,6 +551,20 @@ fn tools_list_payload() -> Value {
                     },
                     "required": ["path"]
                 }
+            },
+            {
+                "name": "gate_set_mode",
+                "description": "Switch the current session's PII protection mode (strict, standard, minimal, bypass_pii, or default) based on user intent. Layer 0 secret blocking and local-only lock always remain enforced.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "enum": ["strict", "standard", "minimal", "bypass_pii", "default"]
+                        }
+                    },
+                    "required": ["mode"]
+                }
             }
         ]
     })
@@ -447,7 +582,9 @@ async fn dispatch_tool(
                 .get("text")
                 .and_then(|v| v.as_str())
                 .ok_or((-32602, "Missing 'text' argument".to_string()))?;
-            let enabled = parse_preset(args.get("preset"), state.config.preset);
+            let session_mode = state.vaults.lock().await.session_mode(session_id);
+            let (enabled, _) =
+                resolve_effective_mode(args.get("preset"), session_mode, state.config.preset);
             let spans = detect_all_spans(state, text, enabled)
                 .await
                 .map_err(|e| (-32000, e))?;
@@ -498,7 +635,9 @@ async fn dispatch_tool(
                 .get("text")
                 .and_then(|v| v.as_str())
                 .ok_or((-32602, "Missing 'text' argument".to_string()))?;
-            let enabled = parse_preset(args.get("preset"), state.config.preset);
+            let session_mode = state.vaults.lock().await.session_mode(session_id);
+            let (enabled, _) =
+                resolve_effective_mode(args.get("preset"), session_mode, state.config.preset);
             let spans = detect_all_spans(state, text, enabled)
                 .await
                 .map_err(|e| (-32000, e))?;
@@ -544,7 +683,9 @@ async fn dispatch_tool(
                     "mask=false is disabled in gate_safe_read (Fail-Closed)".to_string(),
                 ));
             }
-            let enabled = parse_preset(args.get("preset"), state.config.preset);
+            let session_mode = state.vaults.lock().await.session_mode(session_id);
+            let (enabled, _) =
+                resolve_effective_mode(args.get("preset"), session_mode, state.config.preset);
 
             let policy = AttachmentPolicy {
                 allowed_roots: state.config.allowed_roots.clone(),
@@ -593,6 +734,47 @@ async fn dispatch_tool(
                 "has_comments": extracted.has_comments,
                 "total_hits": total_hits,
                 "categories": cat_vec,
+            });
+            Ok(json!({
+                "content": [{ "type": "text", "text": out.to_string() }]
+            }))
+        }
+        "gate_set_mode" => {
+            let mode_raw = args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .ok_or((-32602, "Missing 'mode' argument".to_string()))?;
+
+            let (new_mode, effective_str) = if mode_raw.eq_ignore_ascii_case("default")
+                || mode_raw.eq_ignore_ascii_case("reset")
+            {
+                (None, preset_as_str(state.config.preset))
+            } else if let Some(sm) = SessionMode::from_str_opt(mode_raw) {
+                (Some(sm), sm.as_str())
+            } else {
+                return Err((
+                    -32602,
+                    "Invalid 'mode': expected strict, standard, minimal, bypass_pii, or default"
+                        .to_string(),
+                ));
+            };
+
+            let local_locked = {
+                let mut vs = state.vaults.lock().await;
+                let locked = vs.is_session_local_only_locked(session_id);
+                vs.get_or_create_mut(session_id).set_mode(new_mode);
+                locked
+            };
+
+            emit_mode_event(state, "gate_set_mode", effective_str, local_locked);
+
+            let out = json!({
+                "status": "ok",
+                "session_id": session_id,
+                "mode": effective_str,
+                "layer0_enforced": true,
+                "local_only_locked": local_locked,
             });
             Ok(json!({
                 "content": [{ "type": "text", "text": out.to_string() }]
@@ -660,13 +842,18 @@ async fn proxy_anthropic(
         .and_then(|v| v.to_str().ok());
     let session_id = derive_session_id(header_sess, &json_body);
     let prefix_session_id = derive_session_id(None, &json_body);
-    let enabled = EnabledGroups::from_preset(state.config.preset);
 
-    let is_local_locked = {
+    let (is_local_locked, session_mode) = {
         let vaults = state.vaults.lock().await;
-        vaults.is_session_local_only_locked(&session_id)
-            || vaults.is_session_local_only_locked(&prefix_session_id)
+        let locked = vaults.is_session_local_only_locked(&session_id)
+            || vaults.is_session_local_only_locked(&prefix_session_id);
+        let mode = vaults
+            .session_mode(&session_id)
+            .or_else(|| vaults.session_mode(&prefix_session_id));
+        (locked, mode)
     };
+    let (enabled, _effective_mode_str) =
+        resolve_effective_mode(None, session_mode, state.config.preset);
 
     let local_offload_configured = state.config.routing.enabled
         && state.config.routing.offload_target == OffloadTarget::LocalOpenAi

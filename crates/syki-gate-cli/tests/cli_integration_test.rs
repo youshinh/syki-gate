@@ -212,3 +212,109 @@ async fn test_gate_safe_read_rejects_mask_false_and_loopback_validation() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn test_v1_mode_and_mcp_gate_set_mode() {
+    let cfg = SykiGateConfig {
+        preset: FilterPreset::Standard,
+        enable_layer2: false,
+        ..Default::default()
+    };
+    let token = "tok-mode-test";
+    let (port, handle) = spawn_test_server(cfg, token).await;
+    let base = format!("http://127.0.0.1:{port}");
+
+    tokio::task::spawn_blocking(move || {
+        // 1. Unauthenticated POST /v1/mode -> 401
+        let unauth = ureq::post(&format!("{base}/v1/mode"))
+            .set("Content-Type", "application/json")
+            .send_string(r#"{"mode":"bypass_pii"}"#);
+        assert!(matches!(unauth, Err(ureq::Error::Status(401, _))));
+
+        // 2. Invalid mode -> 400
+        let bad = ureq::post(&format!("{base}/v1/mode"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("Content-Type", "application/json")
+            .send_string(r#"{"mode":"bogus"}"#);
+        assert!(matches!(bad, Err(ureq::Error::Status(400, _))));
+
+        // 3. Valid POST /v1/mode bypass_pii -> 200
+        let ok = ureq::post(&format!("{base}/v1/mode"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("X-Syki-Session", "sess-mode-1")
+            .set("Content-Type", "application/json")
+            .send_string(r#"{"mode":"bypass_pii"}"#)
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+        let ok_json: Value = serde_json::from_str(&ok.into_string().unwrap()).unwrap();
+        assert_eq!(ok_json["mode"], "bypass_pii");
+        assert_eq!(ok_json["layer0_enforced"], true);
+
+        // 4. Recent events contains mode metadata
+        let rec = ureq::get(&format!("{base}/v1/events/recent"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .call()
+            .unwrap();
+        let rec_json: Value = serde_json::from_str(&rec.into_string().unwrap()).unwrap();
+        assert_eq!(rec_json["events"][0]["mode"], "bypass_pii");
+
+        // 5. In bypass_pii, email (Layer 1) is NOT masked, but Layer 0 secret IS still masked/detected
+        let mask_bypass = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "gate_mask",
+                "arguments": {
+                    "text": "contact alice@example.com token=ghp_1234567890abcdef1234567890abcdef1234"
+                }
+            }
+        });
+        let r_bypass = ureq::post(&format!("{base}/mcp"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("X-Syki-Session", "sess-mode-1")
+            .set("Content-Type", "application/json")
+            .send_string(&mask_bypass.to_string())
+            .unwrap();
+        let v_bypass: Value = serde_json::from_str(&r_bypass.into_string().unwrap()).unwrap();
+        let inner_bypass: Value =
+            serde_json::from_str(v_bypass["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let masked_bypass = inner_bypass["masked_text"].as_str().unwrap();
+        assert!(masked_bypass.contains("alice@example.com"));
+        assert!(!masked_bypass.contains("ghp_1234567890abcdef"));
+
+        // 6. Switch back to standard via MCP gate_set_mode -> email IS masked again
+        let set_std = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "gate_set_mode",
+                "arguments": { "mode": "standard" }
+            }
+        });
+        let r_set = ureq::post(&format!("{base}/mcp"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("X-Syki-Session", "sess-mode-1")
+            .set("Content-Type", "application/json")
+            .send_string(&set_std.to_string())
+            .unwrap();
+        assert_eq!(r_set.status(), 200);
+
+        let r_std = ureq::post(&format!("{base}/mcp"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("X-Syki-Session", "sess-mode-1")
+            .set("Content-Type", "application/json")
+            .send_string(&mask_bypass.to_string())
+            .unwrap();
+        let v_std: Value = serde_json::from_str(&r_std.into_string().unwrap()).unwrap();
+        let inner_std: Value =
+            serde_json::from_str(v_std["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let masked_std = inner_std["masked_text"].as_str().unwrap();
+        assert!(!masked_std.contains("alice@example.com"));
+    })
+    .await
+    .unwrap();
+
+    handle.abort();
+}
