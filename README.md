@@ -1,47 +1,46 @@
-# syki::gate (`syki-gate`)
+# syki-gate
 
-Local-first PII / secret masking MCP server and Anthropic API reverse proxy.
+Local PII masking proxy and MCP server for desktop AI clients.  
+Pseudonymizes sensitive entities on-device before requests leave `127.0.0.1`, and rehydrates responses in real time.
+
+---
 
 ## Architecture
 
-- **`crates/syki-filter-core`**: OS-independent 3-layer PII engine
-  - **Layer 0** (`layer0_secret.rs`): Irreversible secret stripping (`apikey`/`token`/`secret`/`password`, URL userinfo, secret query params) -> `[秘密除去]`
-  - **Layer 1** (`layer1_rules.rs`): Longest-match custom dictionary + 6 built-in regex categories (`key`, `email`, `address`, `phone`, `fin`, `id`) with path / Git SHA / code-identifier false-positive suppression
-  - **Layer 2** (`layer2_ort.rs`): Local ONNX Runtime (`ort` `load-dynamic`) + `tokenizers` sliding-window inference (`MAX_SEQ_LEN=512`, `STRIDE=128`), BIO repair, Japanese honorific trimming, `manifest.json` SHA-256 verification
-  - **Merge & Placeholder** (`merge.rs`, `placeholder.rs`): Layer 0 > 1 > 2 priority merge, `is_char_boundary` Fail-Closed check, collision-skipping placeholder generation (`[[ORG_A]]` / `__SYKI_ORG_01__`)
-- **`crates/syki-gate-core`**: Session-isolated `SessionVault` (`Zeroizing<String>`, Idle TTL, LRU), salted `blake3` `SpanCache` (stores spans only), `SseRehydrator` (incremental UTF-8 + per-`content_block` index buffer + JSON-escaped `input_json_delta` restoration), attachment policy & IR
-- **`crates/syki-gate-engines`**: Dedicated synchronous `ort::Session` worker thread (`intra_op=4, inter_op=1`) + safe file / `.xlsx` (`SheetVisible::Visible` only, NTFS ADS & symlink/junction Fail-Closed) extractors
-- **`crates/syki-gate-wire`**: Wire-level JSON surgical patcher (`serde_json` `preserve_order`) for Anthropic `/v1/messages` & `/v1/messages/count_tokens`
-- **`crates/syki-gate-cli`**: Single binary `syki-gate` (`serve`, `mcp`, `fetch-ort`)
+```mermaid
+flowchart LR
+  Client["Claude / MCP Client"] -->|127.0.0.1:8787| Gate["syki-gate"]
+  Gate -->|Layer 0 / 1 / 2| Vault["Session Vault"]
+  Gate -->|Masked JSON| Cloud["Anthropic API"]
+  Cloud -->|SSE / JSON| Gate
+  Gate -->|Local-only Ratchet| Local["Local OpenAI Server"]
+```
 
-## Quick Start (Windows)
+- **Layer 0** — Secrets (`apikey`, `token`, URL userinfo): blocked (`403`) or irreversibly stripped.
+- **Layer 1** — Deterministic rules: custom dictionary, email, phone, address, ID, financial amounts.
+- **Layer 2** — Local ONNX NER (`syki-filter`, `ort` + `tokenizers`): contextual `ORG`, `PER`, `LOC`, `ID`.
+- **Session Vault** — Per-session bijective mapping (`Zeroizing<String>`) with real-time SSE rehydration.
+- **One-way Ratchet** — Sessions offloaded to a local OpenAI-compatible server are locked local-only.
 
-### 1. Build & Fetch ONNX Runtime
+---
+
+## Quick Start
 
 ```powershell
 cargo build --release --bin syki-gate
 .\target\release\syki-gate.exe fetch-ort
-```
 
-### 2. Configure & Start Daemon
-
-```powershell
 Copy-Item syki-gate.example.toml syki-gate.toml
-# Edit syki-gate.toml to set `model_dir` and `allowed_roots`
 .\target\release\syki-gate.exe serve
 ```
 
-> `serve` automatically loads `./syki-gate.toml` when `--config` is omitted, or accepts `--config <path>`.
+`serve` binds `127.0.0.1:8787` and loads `./syki-gate.toml` automatically when present.
 
-Verify health:
+---
 
-```powershell
-curl http://127.0.0.1:8787/health
-```
+## Client Setup
 
-### 3. Connect Antigravity / MCP Clients
-
-Add to `mcp_config.json` (`mcpServers`):
+**MCP (`mcp_config.json`)**
 
 ```json
 {
@@ -54,9 +53,7 @@ Add to `mcp_config.json` (`mcpServers`):
 }
 ```
 
-### 4. Connect Claude Code / Anthropic Clients
-
-Add to `~/.claude/settings.json`:
+**Anthropic Proxy (`~/.claude/settings.json`)**
 
 ```json
 {
@@ -66,15 +63,20 @@ Add to `~/.claude/settings.json`:
 }
 ```
 
-## Security Guarantees
+---
 
-- **Loopback-only & DNS Rebinding Guard**: `127.0.0.1:8787` binding with strict `Host` and `Origin` header validation (403 on mismatch).
-- **Token Protection**: `%LOCALAPPDATA%\syki-gate\session.token` written atomically with current-user-only Win32 ACL (`PROTECTED_DACL_SECURITY_INFORMATION`).
-- **DLL Hardening**: `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)` + `SetDllDirectoryW("")` + SHA-256 verification before loading `onnxruntime.dll`.
-- **Fail-Closed Wire Proxy**: Base64 `image`/`document` blocks and `multipart/form-data` return `403`; unsupported `Content-Encoding` returns `415`; `thinking`/`redacted_thinking`/`signature` and unknown fields/blocks pass through unmodified.
+## Workspace
 
-## Testing
+| Crate | Responsibility |
+| :--- | :--- |
+| `syki-filter-core` | 3-layer PII detection, span merge, placeholder engine |
+| `syki-gate-core` | Session vault, salted BLAKE3 span cache, SSE rehydrator, IR |
+| `syki-gate-engines` | Dedicated ONNX worker thread, safe file / `.xlsx` extractors |
+| `syki-gate-wire` | Anthropic surgical JSON patcher and OpenAI offload converter |
+| `syki-gate-cli` | `syki-gate` binary (`serve`, `mcp`, `fetch-ort`) |
 
-```powershell
-cargo test --workspace
-```
+---
+
+## License
+
+MIT
