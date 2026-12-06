@@ -4,6 +4,14 @@ use std::path::{Path, PathBuf};
 use syki_filter_core::layer1_rules::DictEntry;
 use syki_filter_core::FilterPreset;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OffloadTarget {
+    #[default]
+    SameWire,
+    LocalOpenAi,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutingConfig {
     #[serde(default)]
@@ -11,9 +19,15 @@ pub struct RoutingConfig {
     #[serde(default = "default_enable_layer2")]
     pub block_on_layer0_secret: bool,
     #[serde(default)]
+    pub offload_target: OffloadTarget,
+    #[serde(default)]
     pub lightweight_model: Option<String>,
     #[serde(default)]
     pub offload_no_tools_max_tokens: Option<u32>,
+    #[serde(default)]
+    pub local_openai_url: Option<String>,
+    #[serde(default)]
+    pub local_model: Option<String>,
 }
 
 impl Default for RoutingConfig {
@@ -21,9 +35,25 @@ impl Default for RoutingConfig {
         Self {
             enabled: false,
             block_on_layer0_secret: true,
+            offload_target: OffloadTarget::SameWire,
             lightweight_model: None,
             offload_no_tools_max_tokens: None,
+            local_openai_url: std::env::var("SYKI_LOCAL_OPENAI_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            local_model: None,
         }
+    }
+}
+
+impl RoutingConfig {
+    pub fn effective_local_openai_url(&self) -> Option<String> {
+        if let Ok(env_url) = std::env::var("SYKI_LOCAL_OPENAI_URL") {
+            if !env_url.trim().is_empty() {
+                return Some(env_url);
+            }
+        }
+        self.local_openai_url.clone()
     }
 }
 

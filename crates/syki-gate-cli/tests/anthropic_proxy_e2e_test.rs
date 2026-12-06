@@ -610,6 +610,7 @@ async fn test_9_layer0_block_and_lightweight_routing() {
             block_on_layer0_secret: true,
             lightweight_model: Some("claude-haiku-4-5-20251001".to_string()),
             offload_no_tools_max_tokens: Some(1024),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -718,4 +719,287 @@ async fn test_9_layer0_block_and_lightweight_routing() {
 
     proxy_h.abort();
     up_h.abort();
+}
+
+#[derive(Default)]
+struct MockOpenAiState {
+    recorded: Mutex<Vec<Value>>,
+    mode: Mutex<MockOpenAiMode>,
+}
+
+#[derive(Clone)]
+enum MockOpenAiMode {
+    Json,
+    Sse,
+    Error500,
+}
+
+impl Default for MockOpenAiMode {
+    fn default() -> Self {
+        Self::Json
+    }
+}
+
+async fn mock_openai_handler(
+    State(st): State<Arc<MockOpenAiState>>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    st.recorded.lock().unwrap().push(v);
+
+    let mode = st.mode.lock().unwrap().clone();
+    match mode {
+        MockOpenAiMode::Json => (
+            StatusCode::OK,
+            [("content-type", "application/json")],
+            json!({
+                "id": "chatcmpl_local_1",
+                "model": "syki-lite",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "ローカル応答: 株式会社銀河ソフト" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 12, "completion_tokens": 8 }
+            })
+            .to_string(),
+        )
+            .into_response(),
+        MockOpenAiMode::Sse => {
+            let sse = [
+                "data: {\"id\":\"chatcmpl_sse_1\",\"model\":\"syki-lite\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"こんにちは\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"chatcmpl_sse_1\",\"model\":\"syki-lite\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"世界\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"chatcmpl_sse_1\",\"model\":\"syki-lite\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+                "data: [DONE]\n\n",
+            ]
+            .join("");
+            (
+                StatusCode::OK,
+                [("content-type", "text/event-stream; charset=utf-8")],
+                sse,
+            )
+                .into_response()
+        }
+        MockOpenAiMode::Error500 => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [("content-type", "application/json")],
+            json!({ "error": { "message": "local model OOM" } }).to_string(),
+        )
+            .into_response(),
+    }
+}
+
+#[tokio::test]
+async fn test_10_phase2b2_local_openai_offload_and_one_way_ratchet() {
+    use syki_gate_cli::config::{OffloadTarget, RoutingConfig};
+
+    let (cloud_url, cloud_st, cloud_h) = spawn_mock_upstream().await;
+
+    let oai_st = Arc::new(MockOpenAiState::default());
+    let oai_app = Router::new()
+        .route("/v1/chat/completions", post(mock_openai_handler))
+        .with_state(oai_st.clone());
+    let oai_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let oai_port = oai_listener.local_addr().unwrap().port();
+    let oai_h = tokio::spawn(async move {
+        axum::serve(oai_listener, oai_app).await.unwrap();
+    });
+    let oai_url = format!("http://127.0.0.1:{oai_port}/v1/chat/completions");
+
+    let cfg = SykiGateConfig {
+        preset: FilterPreset::Strict,
+        enable_layer2: false,
+        anthropic_upstream_url: cloud_url,
+        custom_dictionary: vec![DictEntry {
+            term: "株式会社銀河ソフト".into(),
+            category: Category::Org,
+        }],
+        routing: RoutingConfig {
+            enabled: true,
+            block_on_layer0_secret: true,
+            offload_target: OffloadTarget::LocalOpenAi,
+            lightweight_model: None,
+            offload_no_tools_max_tokens: Some(1024),
+            local_openai_url: Some(oai_url),
+            local_model: Some("syki-lite".to_string()),
+        },
+        ..Default::default()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = AppState::new(cfg, port, "local-tok".to_string(), None);
+    let mut sse_rx = state.events_tx.subscribe();
+    let app = build_router(state);
+    let proxy_h = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let proxy_url = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
+
+    // 1a. Local offload non-streaming (unmasked raw plaintext sent to local OpenAI)
+    let r_json = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("X-Syki-Session", "sess-local-1")
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 512,
+            "system": "丁寧な秘書です",
+            "messages": [{ "role": "user", "content": "株式会社銀河ソフトの件" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_json.status(), 200);
+    let anth_json: Value = r_json.json().await.unwrap();
+    assert_eq!(anth_json["type"], "message");
+    assert_eq!(anth_json["stop_reason"], "end_turn");
+    assert_eq!(anth_json["content"][0]["text"], "ローカル応答: 株式会社銀河ソフト");
+    assert_eq!(anth_json["usage"]["input_tokens"], 12);
+    assert_eq!(anth_json["usage"]["output_tokens"], 8);
+
+    // Verify local mock received RAW unmasked plaintext
+    {
+        let oai_recs = oai_st.recorded.lock().unwrap();
+        assert_eq!(oai_recs.len(), 1);
+        assert_eq!(oai_recs[0]["model"], "syki-lite");
+        assert_eq!(oai_recs[0]["messages"][0]["role"], "system");
+        assert_eq!(oai_recs[0]["messages"][1]["content"], "株式会社銀河ソフトの件");
+    }
+    let ev1: Value = serde_json::from_str(&sse_rx.try_recv().unwrap()).unwrap();
+    assert_eq!(ev1["route_model"], "syki-lite");
+    assert_eq!(ev1["local_only_locked"], true);
+
+    // 1b. Local offload streaming (OpenAI SSE -> strict 6-event Anthropic SSE sequence)
+    *oai_st.mode.lock().unwrap() = MockOpenAiMode::Sse;
+    let r_sse = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("X-Syki-Session", "sess-local-1")
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 512,
+            "stream": true,
+            "messages": [{ "role": "user", "content": "挨拶して" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_sse.status(), 200);
+    let sse_text = r_sse.text().await.unwrap();
+    let events: Vec<&str> = sse_text
+        .lines()
+        .filter_map(|l| l.strip_prefix("event: "))
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop"
+        ]
+    );
+    assert!(sse_text.contains("こんにちは"));
+    assert!(sse_text.contains("世界"));
+    assert!(sse_text.contains("\"stop_reason\":\"end_turn\""));
+    let _ = sse_rx.try_recv();
+
+    // 2. One-way ratchet verification on sess-local-1:
+    // 2a. Pure text with max_tokens > 1024 -> continues to local (never cloud)
+    *oai_st.mode.lock().unwrap() = MockOpenAiMode::Json;
+    let r_big_local = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("X-Syki-Session", "sess-local-1")
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 2048,
+            "messages": [{ "role": "user", "content": "続き" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_big_local.status(), 200);
+    let _ = sse_rx.try_recv();
+
+    // 2b. Tools request on locked session -> 403 Fail-Closed (NEVER reaches cloud)
+    let r_locked_block = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("X-Syki-Session", "sess-local-1")
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 512,
+            "tools": [{ "name": "Read", "description": "read", "input_schema": { "type": "object" } }],
+            "messages": [{ "role": "user", "content": "ツール使って" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_locked_block.status(), 403);
+    let block_json: Value = r_locked_block.json().await.unwrap();
+    assert_eq!(block_json["error"]["message"], "Session is locked to local-only mode");
+    assert_eq!(cloud_st.recorded.lock().unwrap().len(), 0, "Locked session must never touch cloud");
+    let _ = sse_rx.try_recv();
+
+    // 3a. Layer 0 secret on fresh local session -> 403 blocked before hitting local or cloud
+    let oai_count_before = oai_st.recorded.lock().unwrap().len();
+    let r_l0 = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("X-Syki-Session", "sess-fresh-l0")
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 512,
+            "messages": [{ "role": "user", "content": "https://u:pw@example.com?token=ABC123" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_l0.status(), 403);
+    assert_eq!(oai_st.recorded.lock().unwrap().len(), oai_count_before);
+    let _ = sse_rx.try_recv();
+
+    // 3b. Fresh session WITH tools -> bypasses local offload and goes to cloud (masked!)
+    let r_cloud = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("X-Syki-Session", "sess-fresh-cloud")
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 512,
+            "tools": [{ "name": "Read", "description": "read", "input_schema": { "type": "object" } }],
+            "messages": [{ "role": "user", "content": "株式会社銀河ソフトの件" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cloud.status(), 200);
+    {
+        let cloud_recs = cloud_st.recorded.lock().unwrap();
+        assert_eq!(cloud_recs.len(), 1);
+        assert_eq!(cloud_recs[0].json_body["messages"][0]["content"], "[[ORG_A]]の件");
+    }
+    let _ = sse_rx.try_recv();
+
+    // 4. Local 500 error normalized to Anthropic error JSON
+    *oai_st.mode.lock().unwrap() = MockOpenAiMode::Error500;
+    let r_err = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .header("X-Syki-Session", "sess-local-err")
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 512,
+            "messages": [{ "role": "user", "content": "エラーテスト" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_err.status(), 500);
+    let err_body: Value = r_err.json().await.unwrap();
+    assert_eq!(err_body["type"], "error");
+    assert_eq!(err_body["error"]["type"], "api_error");
+    assert!(err_body["error"]["message"].as_str().unwrap().contains("local model OOM"));
+
+    proxy_h.abort();
+    oai_h.abort();
+    cloud_h.abort();
 }

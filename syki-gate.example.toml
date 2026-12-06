@@ -25,5 +25,8 @@ category = "org"
 [routing]
 enabled = false
 block_on_layer0_secret = true
+offload_target = "same_wire" # or "local_openai"
 # lightweight_model = "claude-haiku-4-5-20251001"
 # offload_no_tools_max_tokens = 1024
+# local_openai_url = "http://127.0.0.1:8080/v1/chat/completions"
+# local_model = "syki-lite"

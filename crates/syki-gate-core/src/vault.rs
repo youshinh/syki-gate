@@ -17,6 +17,9 @@ pub struct SessionVault {
     token_to_orig: HashMap<String, (Category, Zeroizing<String>)>,
     used_tokens: HashSet<String>,
     last_access: Instant,
+    /// One-way ratchet: once a session sends unmasked plaintext to a local LLM,
+    /// it can never be forwarded to cloud upstreams for the rest of the session.
+    local_only_locked: bool,
 }
 
 impl SessionVault {
@@ -28,7 +31,17 @@ impl SessionVault {
             token_to_orig: HashMap::new(),
             used_tokens: HashSet::new(),
             last_access: Instant::now(),
+            local_only_locked: false,
         }
+    }
+
+    pub fn is_local_only_locked(&self) -> bool {
+        self.local_only_locked
+    }
+
+    pub fn lock_local_only(&mut self) {
+        self.touch();
+        self.local_only_locked = true;
     }
 
     pub fn touch(&mut self) {

@@ -1,4 +1,4 @@
-use crate::config::SykiGateConfig;
+use crate::config::{OffloadTarget, SykiGateConfig};
 use axum::body::Bytes;
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -29,6 +29,11 @@ use syki_gate_engines::worker::PiiWorkerHandle;
 use syki_gate_wire::anthropic::{
     apply_lightweight_routing, decode_request_body, derive_session_id, patch_outbound_request,
     rehydrate_inbound_response, MaskMode, WireError,
+};
+use syki_gate_wire::anthropic_to_openai::{
+    convert_anthropic_to_openai, convert_openai_to_anthropic_response,
+    has_layer0_secret_in_request, is_pure_text_offload_eligible, normalize_local_error_response,
+    OpenAiToAnthropicSse,
 };
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
 use tokio_stream::wrappers::ReceiverStream;
@@ -194,7 +199,7 @@ async fn handle_events(
 }
 
 fn emit_event(state: &AppState, tool: &str, hit_count: usize, categories: &[String]) {
-    emit_event_meta(state, tool, hit_count, categories, None, None);
+    emit_event_meta(state, tool, hit_count, categories, None, None, false);
 }
 
 fn emit_event_meta(
@@ -204,6 +209,7 @@ fn emit_event_meta(
     categories: &[String],
     route_model: Option<&str>,
     blocked_reason: Option<&str>,
+    local_only_locked: bool,
 ) {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -219,6 +225,9 @@ fn emit_event_meta(
     }
     if let Some(br) = blocked_reason {
         obj.insert("blocked_reason".to_string(), json!(br));
+    }
+    if local_only_locked {
+        obj.insert("local_only_locked".to_string(), json!(true));
     }
     let _ = state.events_tx.send(Value::Object(obj).to_string());
 }
@@ -625,6 +634,51 @@ async fn proxy_anthropic(
     let session_id = derive_session_id(header_sess, &json_body);
     let enabled = EnabledGroups::from_preset(state.config.preset);
 
+    let is_local_locked = {
+        let mut vaults = state.vaults.lock().await;
+        vaults.get_or_create_mut(&session_id).is_local_only_locked()
+    };
+
+    let local_offload_configured = state.config.routing.enabled
+        && state.config.routing.offload_target == OffloadTarget::LocalOpenAi
+        && path == "/v1/messages";
+    let pure_text = is_pure_text_offload_eligible(&json_body);
+    let under_max_tokens = match state.config.routing.offload_no_tools_max_tokens {
+        Some(limit) => json_body
+            .get("max_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|n| n <= limit as u64)
+            .unwrap_or(false),
+        None => true,
+    };
+
+    if is_local_locked {
+        if local_offload_configured && pure_text {
+            return proxy_to_local_openai(state, path, &session_id, &json_body).await;
+        }
+        emit_event_meta(
+            &state,
+            path,
+            0,
+            &[],
+            None,
+            Some("Session is locked to local-only mode"),
+            true,
+        );
+        let err_json = json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "Session is locked to local-only mode"
+            }
+        });
+        return (StatusCode::FORBIDDEN, Json(err_json)).into_response();
+    }
+
+    if local_offload_configured && pure_text && under_max_tokens {
+        return proxy_to_local_openai(state, path, &session_id, &json_body).await;
+    }
+
     let stats = {
         let mut vaults = state.vaults.lock().await;
         let vault = vaults.get_or_create_mut(&session_id);
@@ -659,6 +713,7 @@ async fn proxy_anthropic(
             &cat_vec,
             None,
             Some("layer0_secret_detected"),
+            false,
         );
         let err_json = json!({
             "type": "error",
@@ -671,7 +726,9 @@ async fn proxy_anthropic(
     }
 
     let mut route_model: Option<String> = None;
-    if state.config.routing.enabled {
+    if state.config.routing.enabled
+        && state.config.routing.offload_target == OffloadTarget::SameWire
+    {
         if let (Some(ref lw_model), Some(max_tok)) = (
             &state.config.routing.lightweight_model,
             state.config.routing.offload_no_tools_max_tokens,
@@ -693,6 +750,7 @@ async fn proxy_anthropic(
         &cat_vec,
         route_model.as_deref(),
         None,
+        false,
     );
 
     let outbound_bytes = match serde_json::to_vec(&json_body) {
@@ -829,4 +887,147 @@ async fn proxy_anthropic(
     }
 
     (status, passthrough_headers, resp_bytes).into_response()
+}
+
+async fn proxy_to_local_openai(
+    state: Arc<AppState>,
+    path: &str,
+    session_id: &str,
+    anthropic_body: &Value,
+) -> Response {
+    if state.config.routing.block_on_layer0_secret && has_layer0_secret_in_request(anthropic_body) {
+        emit_event_meta(
+            &state,
+            path,
+            0,
+            &[],
+            None,
+            Some("layer0_secret_detected"),
+            false,
+        );
+        let err_json = json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "Request blocked by syki-gate: Layer 0 secret detected"
+            }
+        });
+        return (StatusCode::FORBIDDEN, Json(err_json)).into_response();
+    }
+
+    let Some(local_url) = state.config.routing.effective_local_openai_url() else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "type": "error",
+                "error": { "type": "api_error", "message": "local_openai_url is not configured" }
+            })),
+        )
+            .into_response();
+    };
+
+    // Engage one-way ratchet BEFORE sending raw plaintext to local model
+    {
+        let mut vaults = state.vaults.lock().await;
+        vaults.get_or_create_mut(session_id).lock_local_only();
+    }
+
+    let target_model = state
+        .config
+        .routing
+        .local_model
+        .as_deref()
+        .unwrap_or("syki-lite")
+        .to_string();
+    let openai_body = convert_anthropic_to_openai(anthropic_body, Some(&target_model));
+    emit_event_meta(&state, path, 0, &[], Some(&target_model), None, true);
+
+    let outbound_bytes = match serde_json::to_vec(&openai_body) {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+
+    let upstream_resp = match state
+        .http_client
+        .post(&local_url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .body(outbound_bytes)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let err_json = normalize_local_error_response(502, e.to_string().as_bytes());
+            return (StatusCode::BAD_GATEWAY, Json(err_json)).into_response();
+        }
+    };
+
+    let status = StatusCode::from_u16(upstream_resp.status().as_u16())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    if !status.is_success() {
+        let err_bytes = upstream_resp.bytes().await.unwrap_or_default();
+        let err_json = normalize_local_error_response(status.as_u16(), &err_bytes);
+        return (status, Json(err_json)).into_response();
+    }
+
+    let is_stream = anthropic_body.get("stream").and_then(|v| v.as_bool()) == Some(true);
+    let resp_ct = upstream_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if is_stream || resp_ct.contains("text/event-stream") {
+        let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
+        let mut byte_stream = upstream_resp.bytes_stream();
+        let model_clone = target_model.clone();
+
+        tokio::spawn(async move {
+            let mut conv = OpenAiToAnthropicSse::new(model_clone);
+            while let Some(item) = byte_stream.next().await {
+                let Ok(chunk) = item else {
+                    break;
+                };
+                for frame in conv.push_bytes(&chunk) {
+                    if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            for frame in conv.finish() {
+                if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        let body = axum::body::Body::from_stream(ReceiverStream::new(rx));
+        return (StatusCode::OK, hdrs, body).into_response();
+    }
+
+    let resp_bytes = match upstream_resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            let err_json = normalize_local_error_response(502, e.to_string().as_bytes());
+            return (StatusCode::BAD_GATEWAY, Json(err_json)).into_response();
+        }
+    };
+    match serde_json::from_slice::<Value>(&resp_bytes) {
+        Ok(oai_json) => {
+            let anth = convert_openai_to_anthropic_response(&oai_json, &target_model);
+            (StatusCode::OK, Json(anth)).into_response()
+        }
+        Err(e) => {
+            let err_json = normalize_local_error_response(502, e.to_string().as_bytes());
+            (StatusCode::BAD_GATEWAY, Json(err_json)).into_response()
+        }
+    }
 }
