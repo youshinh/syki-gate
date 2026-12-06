@@ -7,14 +7,7 @@ Pseudonymizes sensitive entities on-device before requests leave `127.0.0.1`, an
 
 ## Architecture
 
-```mermaid
-flowchart LR
-  Client["Claude / MCP Client"] -->|127.0.0.1:8787| Gate["syki-gate"]
-  Gate -->|Layer 0 / 1 / 2| Vault["Session Vault"]
-  Gate -->|Masked JSON| Cloud["Anthropic API"]
-  Cloud -->|SSE / JSON| Gate
-  Gate -->|Local-only Ratchet| Local["Local OpenAI Server"]
-```
+<img src="img/architecture.svg" alt="syki-gate architecture" width="100%" />
 
 - **Layer 0** — Secrets (`apikey`, `token`, URL userinfo): blocked (`403`) or irreversibly stripped.
 - **Layer 1** — Deterministic rules: custom dictionary, email, phone, address, ID, financial amounts.
