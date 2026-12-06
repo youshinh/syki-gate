@@ -4,7 +4,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::io::Read;
 use syki_filter_core::placeholder::{PlaceholderFormat, IRREVERSIBLE_MASK};
-use syki_filter_core::{Category, DetectedSpan};
+use syki_filter_core::{Category, DetectedSpan, Layer};
+use syki_gate_core::ir::{GateAction, RouteTarget};
 use syki_gate_core::vault::SessionVault;
 use thiserror::Error;
 
@@ -35,6 +36,7 @@ pub enum MaskMode {
 pub struct PatchStats {
     pub hit_count: usize,
     pub categories: BTreeSet<String>,
+    pub has_layer0_secret: bool,
 }
 
 struct EphemeralOverlay {
@@ -228,6 +230,9 @@ where
         return Ok(());
     }
     for sp in &spans {
+        if sp.layer == Layer::Layer0 || sp.irreversible {
+            stats.has_layer0_secret = true;
+        }
         stats
             .categories
             .insert(sp.category.token_prefix().to_string());
@@ -483,5 +488,59 @@ pub fn rehydrate_inbound_response(body: &mut Value, vault: &mut SessionVault) {
             }
             _ => {}
         }
+    }
+}
+
+/// Deterministic rule-based routing for Anthropic requests (Phase 2B-1).
+/// Offloads `body["model"]` to `lightweight_model` ONLY when:
+/// - `tools` is missing, null, or an empty array
+/// - `messages` history contains no `thinking`, `redacted_thinking`, `tool_use`, or `tool_result`
+/// - `max_tokens` is present and `<= max_tokens_limit`
+pub fn apply_lightweight_routing(
+    body: &mut Value,
+    lightweight_model: &str,
+    max_tokens_limit: u32,
+) -> GateAction {
+    let tools_empty = match body.get("tools") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(arr)) => arr.is_empty(),
+        _ => false,
+    };
+    if !tools_empty {
+        return GateAction::Forward;
+    }
+
+    let Some(max_tok) = body.get("max_tokens").and_then(|v| v.as_u64()) else {
+        return GateAction::Forward;
+    };
+    if max_tok > max_tokens_limit as u64 {
+        return GateAction::Forward;
+    }
+
+    if let Some(Value::Array(msgs)) = body.get("messages") {
+        for msg in msgs {
+            if let Some(Value::Array(blocks)) = msg.get("content") {
+                for b in blocks {
+                    let bt = b.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    if matches!(
+                        bt,
+                        "thinking" | "redacted_thinking" | "tool_use" | "tool_result"
+                    ) {
+                        return GateAction::Forward;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert(
+            "model".to_string(),
+            Value::String(lightweight_model.to_string()),
+        );
+    }
+    GateAction::Route {
+        target: RouteTarget::SameWireModel(lightweight_model.to_string()),
+        reason: "no_tools_short_max_tokens".to_string(),
     }
 }

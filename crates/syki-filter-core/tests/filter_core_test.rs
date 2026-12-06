@@ -87,6 +87,35 @@ fn test_layer1_rules_and_false_positive_suppression() {
 }
 
 #[test]
+fn test_layer1_ipv4_trailing_period_and_english_org_suffix() {
+    let input = [
+        "Please coordinate with Acme Cloud Corp. at 192.168.10.25.",
+        "Also check Example Co., Ltd. and TechNova LLC.",
+        "Tech stack: Rust 1.100, GitHub Actions, PostgreSQL 16, Axum 0.8, v1.2.3.4, 1.2.3.4.5",
+    ]
+    .join("\n");
+
+    let spans = detect_layer1_spans(&input, &[], EnabledGroups::default());
+    let merged = merge_spans(&input, spans).unwrap();
+    let res = mask_with_spans(&input, &merged, &PlaceholderFormat::default());
+
+    assert!(res.masked_text.contains("[[ORG_A]]"), "Acme Cloud Corp. missing: {}", res.masked_text);
+    assert!(res.masked_text.contains("[[ID_A]]"), "192.168.10.25 missing: {}", res.masked_text);
+    assert!(res.masked_text.contains("[[ORG_B]]"), "Example Co., Ltd. missing: {}", res.masked_text);
+    assert!(res.masked_text.contains("[[ORG_C]]"), "TechNova LLC missing: {}", res.masked_text);
+    assert!(!res.masked_text.contains("Acme Cloud Corp."));
+    assert!(!res.masked_text.contains("192.168.10.25"));
+
+    // Zero false positives on tech stack & version numbers
+    assert!(res.masked_text.contains("Rust 1.100"));
+    assert!(res.masked_text.contains("GitHub Actions"));
+    assert!(res.masked_text.contains("PostgreSQL 16"));
+    assert!(res.masked_text.contains("Axum 0.8"));
+    assert!(res.masked_text.contains("v1.2.3.4"));
+    assert!(res.masked_text.contains("1.2.3.4.5"));
+}
+
+#[test]
 fn test_merge_layer_priority_and_char_boundary_fail_closed() {
     let text = "秘密URL https://u:pw@example.com と 株式会社山田商事";
     let spans = vec![

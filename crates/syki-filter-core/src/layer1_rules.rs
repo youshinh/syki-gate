@@ -161,6 +161,21 @@ fn re_id_code() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[A-Z]{2,6}-\d{3,6}(?:-\d{2,6})?").unwrap())
 }
 
+fn re_en_org() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?:[A-Z][A-Za-z0-9&'\-]*(?:[ \t]+[A-Z&][A-Za-z0-9&'\-]*){0,4}[ \t]+(?:Co\.,[ \t]*Ltd\.?|Corp\.?|Inc\.?|LLC|Ltd\.?|L\.L\.C\.|GmbH|K\.K\.))",
+        )
+        .unwrap()
+    })
+}
+
+const EN_ORG_STOP_PREFIXES: &[&str] = &[
+    "The", "A", "An", "Please", "With", "At", "From", "To", "In", "On", "For", "By", "And", "Or",
+    "If", "As", "Of", "Contact", "Meet", "Call",
+];
+
 pub fn detect_layer1_spans(
     text: &str,
     dict: &[DictEntry],
@@ -378,13 +393,20 @@ pub fn detect_layer1_spans(
             if in_ranges(&path_ranges, s, e) {
                 continue;
             }
-            // Suppress version strings like `v1.2.3.4`
+            // Suppress version strings like `v1.2.3.4` and multi-dot sequences like `1.2.3.4.5`,
+            // while allowing sentence-ending period like `192.168.10.25.`
             let p_ok = prev_char(text, s)
                 .map(|c| !c.is_ascii_digit() && c != '.' && c != 'v' && c != 'V')
                 .unwrap_or(true);
-            let n_ok = next_char(text, e)
-                .map(|c| !c.is_ascii_digit() && c != '.')
-                .unwrap_or(true);
+            let n_ok = match next_char(text, e) {
+                None => true,
+                Some('.') => text[e + 1..]
+                    .chars()
+                    .next()
+                    .map(|c2| !c2.is_ascii_alphanumeric() && c2 != '.')
+                    .unwrap_or(true),
+                Some(c) => !c.is_ascii_digit() && c != '.',
+            };
             if p_ok && n_ok && !overlaps_any(&spans, s, e) {
                 spans.push(DetectedSpan {
                     start: s,
@@ -413,6 +435,55 @@ pub fn detect_layer1_spans(
                     start: s,
                     end: e,
                     category: Category::Id,
+                    layer: Layer::Layer1,
+                    irreversible: false,
+                    priority: 1,
+                    score: 1.0,
+                });
+            }
+        }
+    }
+
+    // 8. English organization suffix helper (e.g. `Acme Cloud Corp.`, `Example Inc.`, `Foo Co., Ltd.`)
+    if enabled.is_category_enabled(Category::Org) {
+        for m in re_en_org().find_iter(text) {
+            let mut s = m.start();
+            let e = m.end();
+            if in_ranges(&path_ranges, s, e) {
+                continue;
+            }
+            if prev_char(text, s).map(is_ascii_word).unwrap_or(false) {
+                continue;
+            }
+            let n_ok = next_char(text, e)
+                .map(|c| !is_ascii_word(c))
+                .unwrap_or(true);
+            if !n_ok {
+                continue;
+            }
+            // Strip leading English stop-words if captured at sentence start
+            loop {
+                let sub = &text[s..e];
+                let mut trimmed = false;
+                for &sw in EN_ORG_STOP_PREFIXES {
+                    if let Some(rest) = sub.strip_prefix(sw) {
+                        let ws_len = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+                        if ws_len > 0 && rest.len() > ws_len {
+                            s += sw.len() + ws_len;
+                            trimmed = true;
+                            break;
+                        }
+                    }
+                }
+                if !trimmed {
+                    break;
+                }
+            }
+            if s < e && !overlaps_any(&spans, s, e) {
+                spans.push(DetectedSpan {
+                    start: s,
+                    end: e,
+                    category: Category::Org,
                     layer: Layer::Layer1,
                     irreversible: false,
                     priority: 1,

@@ -21,3 +21,9 @@ max_xlsx_bytes = 20971520
 [[custom_dictionary]]
 term = "株式会社サンプル"
 category = "org"
+
+[routing]
+enabled = false
+block_on_layer0_secret = true
+# lightweight_model = "claude-haiku-4-5-20251001"
+# offload_no_tools_max_tokens = 1024

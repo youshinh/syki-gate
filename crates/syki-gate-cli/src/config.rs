@@ -5,6 +5,29 @@ use syki_filter_core::layer1_rules::DictEntry;
 use syki_filter_core::FilterPreset;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutingConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_enable_layer2")]
+    pub block_on_layer0_secret: bool,
+    #[serde(default)]
+    pub lightweight_model: Option<String>,
+    #[serde(default)]
+    pub offload_no_tools_max_tokens: Option<u32>,
+}
+
+impl Default for RoutingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            block_on_layer0_secret: true,
+            lightweight_model: None,
+            offload_no_tools_max_tokens: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SykiGateConfig {
     #[serde(default = "default_listen")]
     pub listen: String,
@@ -36,6 +59,8 @@ pub struct SykiGateConfig {
     pub max_text_bytes: u64,
     #[serde(default = "default_max_xlsx_bytes")]
     pub max_xlsx_bytes: u64,
+    #[serde(default)]
+    pub routing: RoutingConfig,
 }
 
 fn default_listen() -> String {
@@ -107,6 +132,7 @@ impl Default for SykiGateConfig {
             worker_queue_capacity: default_worker_queue_capacity(),
             max_text_bytes: default_max_text_bytes(),
             max_xlsx_bytes: default_max_xlsx_bytes(),
+            routing: RoutingConfig::default(),
         }
     }
 }

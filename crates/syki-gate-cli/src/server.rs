@@ -21,13 +21,14 @@ use syki_filter_core::placeholder::PlaceholderFormat;
 use syki_filter_core::{DetectedSpan, EnabledGroups, FilterPreset};
 use syki_gate_core::attachment::{AttachmentExtractor, AttachmentPolicy};
 use syki_gate_core::cache::SpanCache;
+use syki_gate_core::ir::{GateAction, RouteTarget};
 use syki_gate_core::sse_rehydrate::SseRehydrator;
 use syki_gate_core::vault::VaultStore;
 use syki_gate_engines::extractors::SafeAttachmentExtractor;
 use syki_gate_engines::worker::PiiWorkerHandle;
 use syki_gate_wire::anthropic::{
-    decode_request_body, derive_session_id, patch_outbound_request, rehydrate_inbound_response,
-    MaskMode, WireError,
+    apply_lightweight_routing, decode_request_body, derive_session_id, patch_outbound_request,
+    rehydrate_inbound_response, MaskMode, WireError,
 };
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
 use tokio_stream::wrappers::ReceiverStream;
@@ -193,18 +194,33 @@ async fn handle_events(
 }
 
 fn emit_event(state: &AppState, tool: &str, hit_count: usize, categories: &[String]) {
+    emit_event_meta(state, tool, hit_count, categories, None, None);
+}
+
+fn emit_event_meta(
+    state: &AppState,
+    tool: &str,
+    hit_count: usize,
+    categories: &[String],
+    route_model: Option<&str>,
+    blocked_reason: Option<&str>,
+) {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let payload = json!({
-        "ts": ts,
-        "tool": tool,
-        "hit_count": hit_count,
-        "categories": categories,
-    })
-    .to_string();
-    let _ = state.events_tx.send(payload);
+    let mut obj = serde_json::Map::new();
+    obj.insert("ts".to_string(), json!(ts));
+    obj.insert("tool".to_string(), json!(tool));
+    obj.insert("hit_count".to_string(), json!(hit_count));
+    obj.insert("categories".to_string(), json!(categories));
+    if let Some(rm) = route_model {
+        obj.insert("route_model".to_string(), json!(rm));
+    }
+    if let Some(br) = blocked_reason {
+        obj.insert("blocked_reason".to_string(), json!(br));
+    }
+    let _ = state.events_tx.send(Value::Object(obj).to_string());
 }
 
 fn parse_preset(val: Option<&Value>, default_preset: FilterPreset) -> EnabledGroups {
@@ -634,7 +650,50 @@ async fn proxy_anthropic(
     };
 
     let cat_vec: Vec<String> = stats.categories.into_iter().collect();
-    emit_event(&state, path, stats.hit_count, &cat_vec);
+
+    if state.config.routing.block_on_layer0_secret && stats.has_layer0_secret {
+        emit_event_meta(
+            &state,
+            path,
+            stats.hit_count,
+            &cat_vec,
+            None,
+            Some("layer0_secret_detected"),
+        );
+        let err_json = json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "Request blocked by syki-gate: Layer 0 secret detected"
+            }
+        });
+        return (StatusCode::FORBIDDEN, Json(err_json)).into_response();
+    }
+
+    let mut route_model: Option<String> = None;
+    if state.config.routing.enabled {
+        if let (Some(ref lw_model), Some(max_tok)) = (
+            &state.config.routing.lightweight_model,
+            state.config.routing.offload_no_tools_max_tokens,
+        ) {
+            if let GateAction::Route {
+                target: RouteTarget::SameWireModel(m),
+                ..
+            } = apply_lightweight_routing(&mut json_body, lw_model, max_tok)
+            {
+                route_model = Some(m);
+            }
+        }
+    }
+
+    emit_event_meta(
+        &state,
+        path,
+        stats.hit_count,
+        &cat_vec,
+        route_model.as_deref(),
+        None,
+    );
 
     let outbound_bytes = match serde_json::to_vec(&json_body) {
         Ok(b) => b,

@@ -13,6 +13,7 @@ session.token
 *.log
 .scratch/
 tmp/
+tmp_live_test/
 
 # OS / Editor
 .DS_Store

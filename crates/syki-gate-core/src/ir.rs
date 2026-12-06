@@ -29,6 +29,20 @@ pub struct Block {
     pub spans: Vec<ReplaceSpan>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteTarget {
+    SameWireModel(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateAction {
+    Forward,
+    Block { reason: String },
+    Route { target: RouteTarget, reason: String },
+}
+
 impl Block {
     pub fn text(id: impl Into<String>, content: impl Into<String>) -> Self {
         Self {

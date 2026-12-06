@@ -595,3 +595,127 @@ async fn test_7_fail_closed_binary_encoding_and_gzip() {
     proxy_h.abort();
     up_h.abort();
 }
+
+#[tokio::test]
+async fn test_9_layer0_block_and_lightweight_routing() {
+    use syki_gate_cli::config::RoutingConfig;
+
+    let (up_url, up_st, up_h) = spawn_mock_upstream().await;
+    let cfg = SykiGateConfig {
+        preset: FilterPreset::Strict,
+        enable_layer2: false,
+        anthropic_upstream_url: up_url,
+        routing: RoutingConfig {
+            enabled: true,
+            block_on_layer0_secret: true,
+            lightweight_model: Some("claude-haiku-4-5-20251001".to_string()),
+            offload_no_tools_max_tokens: Some(1024),
+        },
+        ..Default::default()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = AppState::new(cfg, port, "route-tok".to_string(), None);
+    let mut sse_rx = state.events_tx.subscribe();
+    let app = build_router(state);
+    let proxy_h = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let proxy_url = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
+
+    // 1. Layer 0 secret (URL userinfo + secret query param) -> 403 Anthropic error JSON, 0 upstream requests
+    let r_l0 = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 512,
+            "messages": [{
+                "role": "user",
+                "content": "接続先: https://admin:pw999@api.example.com/v1?api_key=MYSECRET123"
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_l0.status(), 403);
+    let err_json: Value = r_l0.json().await.unwrap();
+    assert_eq!(err_json["type"], "error");
+    assert_eq!(err_json["error"]["type"], "invalid_request_error");
+    assert_eq!(up_st.recorded.lock().unwrap().len(), 0, "Layer 0 blocked request must never reach upstream");
+    let ev_block: Value = serde_json::from_str(&sse_rx.try_recv().unwrap()).unwrap();
+    assert_eq!(ev_block["blocked_reason"], "layer0_secret_detected");
+
+    // 2. Eligible for lightweight routing (no tools, max_tokens <= 1024, no thinking)
+    let r_route = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 512,
+            "tools": [],
+            "extra_keep": "untouched",
+            "messages": [{ "role": "user", "content": "こんにちは" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_route.status(), 200);
+    let ev_route: Value = serde_json::from_str(&sse_rx.try_recv().unwrap()).unwrap();
+    assert_eq!(ev_route["route_model"], "claude-haiku-4-5-20251001");
+
+    // 3. Has tools -> NOT routed (stays claude-sonnet-4-5)
+    let r_tools = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 512,
+            "tools": [{ "name": "Read", "description": "read file", "input_schema": { "type": "object" } }],
+            "messages": [{ "role": "user", "content": "読んで" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_tools.status(), 200);
+    let _ = sse_rx.try_recv();
+
+    // 4. Has thinking history -> NOT routed (stays claude-sonnet-4-5)
+    let r_think = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 512,
+            "messages": [
+                { "role": "assistant", "content": [{ "type": "thinking", "thinking": "hmm", "signature": "s" }] },
+                { "role": "user", "content": "続けて" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_think.status(), 200);
+    let _ = sse_rx.try_recv();
+
+    // 5. max_tokens > 1024 -> NOT routed (stays claude-sonnet-4-5)
+    let r_big = client
+        .post(format!("{proxy_url}/v1/messages"))
+        .json(&json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 2048,
+            "messages": [{ "role": "user", "content": "長文で" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_big.status(), 200);
+
+    let recs = up_st.recorded.lock().unwrap();
+    assert_eq!(recs.len(), 4);
+    assert_eq!(recs[0].json_body["model"], "claude-haiku-4-5-20251001");
+    assert_eq!(recs[0].json_body["extra_keep"], "untouched");
+    assert_eq!(recs[1].json_body["model"], "claude-sonnet-4-5");
+    assert_eq!(recs[2].json_body["model"], "claude-sonnet-4-5");
+    assert_eq!(recs[3].json_body["model"], "claude-sonnet-4-5");
+
+    proxy_h.abort();
+    up_h.abort();
+}
