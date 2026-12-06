@@ -98,7 +98,7 @@ pub fn run_fetch_ort(dest_dir: Option<PathBuf>) -> Result<PathBuf, String> {
     let mut main_dll_path: Option<PathBuf> = None;
 
     for i in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(i)
             .map_err(|e| format!("ZIP entry error: {e}"))?;
         let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {

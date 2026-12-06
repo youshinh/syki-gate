@@ -1,13 +1,9 @@
-'use strict';
+export const DEFAULT_BASE_URL = 'http://127.0.0.1:8787';
+export const MAX_HISTORY = 20;
+export const PANE_REQUEST_ID = 'syki-gate-history';
+export const POLL_INTERVAL_MS = 2000;
 
-const fs = require('node:fs');
-const path = require('node:path');
-const os = require('node:os');
-
-const DEFAULT_BASE_URL = 'http://127.0.0.1:8787';
-const MAX_HISTORY = 20;
-
-const CATEGORY_COLORS = {
+export const CATEGORY_COLORS = {
   ORG: '#3b82f6',
   PER: '#10b981',
   ADDR: '#f59e0b',
@@ -21,49 +17,67 @@ const CATEGORY_COLORS = {
   PII: '#ec4899',
 };
 
-function getDefaultTokenPath() {
+function safeEnvGet($, key) {
   try {
-    const localAppData = process.env.LOCALAPPDATA;
-    if (localAppData && localAppData.trim()) {
-      return path.join(localAppData, 'syki-gate', 'session.token');
+    if ($ && $.env && typeof $.env.get === 'function') {
+      const val = $.env.get(key);
+      return typeof val === 'string' && val.trim() ? val.trim() : null;
     }
-    return path.join(os.homedir(), '.local', 'share', 'syki-gate', 'session.token');
-  } catch (_) {
-    return null;
-  }
+  } catch (_) {}
+  return null;
 }
 
-function readSessionToken(tokenPath) {
+/**
+ * Resolve session token path aligned with `win_sec.rs`:
+ * 1. `options.tokenPath`
+ * 2. `SYKI_GATE_TOKEN_PATH`
+ * 3. `<LOCALAPPDATA>\syki-gate\session.token`
+ * 4. `<TMPDIR|TEMP|/tmp>/syki-gate/session.token`
+ */
+export function resolveTokenPath($, options) {
+  if (options && typeof options.tokenPath === 'string' && options.tokenPath.trim()) {
+    return options.tokenPath.trim();
+  }
+  const override = safeEnvGet($, 'SYKI_GATE_TOKEN_PATH');
+  if (override) return override;
+
+  const localAppData = safeEnvGet($, 'LOCALAPPDATA');
+  if (localAppData) {
+    const trimmed = localAppData.replace(/[\\/]+$/, '');
+    return `${trimmed}\\syki-gate\\session.token`;
+  }
+
+  const tmp = safeEnvGet($, 'TMPDIR') || safeEnvGet($, 'TEMP') || '/tmp';
+  const trimmedTmp = tmp.replace(/[\\/]+$/, '');
+  return `${trimmedTmp}/syki-gate/session.token`;
+}
+
+export async function readSessionToken($, tokenPath) {
   try {
-    const p = tokenPath || getDefaultTokenPath();
-    if (!p || !fs.existsSync(p)) return null;
-    const raw = fs.readFileSync(p, 'utf8').trim();
-    return raw.length > 0 ? raw : null;
+    if (!$ || !$.fs || typeof $.fs.read !== 'function' || !tokenPath) {
+      return null;
+    }
+    const raw = await $.fs.read(tokenPath);
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : null;
   } catch (_) {
     return null;
   }
 }
 
 /**
- * Parse a single SSE `data: ...` line using a strict metadata whitelist.
- * Never retains or exposes raw text / original PII.
+ * Normalize a GateEvent object using a strict metadata whitelist.
+ * Never retains raw text or original PII.
  */
-function parseSseEventLine(line) {
+export function normalizeEvent(raw) {
   try {
-    if (typeof line !== 'string') return null;
-    const trimmed = line.trim();
-    if (!trimmed.startsWith('data:')) return null;
-    const jsonPart = trimmed.slice(5).trim();
-    if (!jsonPart || jsonPart === '[DONE]') return null;
-    const raw = JSON.parse(jsonPart);
     if (!raw || typeof raw !== 'object') return null;
-
     const categories = Array.isArray(raw.categories)
       ? raw.categories.filter((c) => typeof c === 'string').slice(0, 32)
       : [];
-
     return {
-      ts: typeof raw.ts === 'number' ? raw.ts : Math.floor(Date.now() / 1000),
+      ts: typeof raw.ts === 'number' ? raw.ts : 0,
       tool: typeof raw.tool === 'string' ? raw.tool : 'unknown',
       hit_count: typeof raw.hit_count === 'number' ? raw.hit_count : 0,
       categories,
@@ -76,7 +90,7 @@ function parseSseEventLine(line) {
   }
 }
 
-function createGateState() {
+export function createGateState() {
   return {
     connected: false,
     layer2Ready: false,
@@ -84,23 +98,29 @@ function createGateState() {
     paneOpen: false,
     lastEvent: null,
     history: [],
+    cachedToken: null,
   };
 }
 
-function pushEvent(state, ev) {
-  if (!state || !ev) return state;
-  state.lastEvent = ev;
-  if (ev.local_only_locked) {
-    state.localOnlyLocked = true;
+export function applyRecentEvents(state, rawEvents) {
+  if (!state || !Array.isArray(rawEvents)) return state;
+  const normalized = [];
+  for (const item of rawEvents) {
+    const ev = normalizeEvent(item);
+    if (ev) {
+      normalized.push(ev);
+      if (ev.local_only_locked) {
+        state.localOnlyLocked = true;
+      }
+    }
+    if (normalized.length >= MAX_HISTORY) break;
   }
-  state.history.unshift(ev);
-  if (state.history.length > MAX_HISTORY) {
-    state.history.length = MAX_HISTORY;
-  }
+  state.history = normalized;
+  state.lastEvent = normalized.length > 0 ? normalized[0] : null;
   return state;
 }
 
-function formatCategoryPills(categories) {
+export function formatCategoryPills(categories) {
   if (!Array.isArray(categories) || categories.length === 0) return [];
   const counts = Object.create(null);
   const order = [];
@@ -121,7 +141,7 @@ function formatCategoryPills(categories) {
   }));
 }
 
-function renderBandModel(state) {
+export function buildAbovePromptModel(state) {
   if (!state || !state.connected) {
     return {
       tone: 'muted',
@@ -131,40 +151,23 @@ function renderBandModel(state) {
       routeModel: null,
       localOnlyLocked: Boolean(state && state.localOnlyLocked),
       blockedReason: null,
-      text: 'syki::gate OFF (待機/切断)',
     };
   }
 
   const last = state.lastEvent;
   if (last && last.blocked_reason) {
-    const text = `syki::gate BLOCKED · ${last.blocked_reason}`;
     return {
       tone: 'danger',
       color: '#ef4444',
-      badge: 'syki::gate BLOCKED',
+      badge: `syki::gate BLOCKED · ${last.blocked_reason}`,
       pills: formatCategoryPills(last.categories),
       routeModel: last.route_model || null,
       localOnlyLocked: state.localOnlyLocked,
       blockedReason: last.blocked_reason,
-      text,
     };
   }
 
   const pills = last ? formatCategoryPills(last.categories) : [];
-  const parts = ['syki::gate ON'];
-  if (pills.length > 0) {
-    parts.push(pills.map((p) => p.label).join(' '));
-  }
-  if (last && last.hit_count > 0) {
-    parts.push(`hits:${last.hit_count}`);
-  }
-  if (last && last.route_model) {
-    parts.push(`Route:${last.route_model}`);
-  }
-  if (state.localOnlyLocked) {
-    parts.push('Local-Only');
-  }
-
   return {
     tone: state.localOnlyLocked ? 'warning' : 'active',
     color: state.localOnlyLocked ? '#f59e0b' : '#10b981',
@@ -173,211 +176,183 @@ function renderBandModel(state) {
     routeModel: last ? last.route_model : null,
     localOnlyLocked: state.localOnlyLocked,
     blockedReason: null,
-    text: parts.join(' · '),
+    hitCount: last ? last.hit_count : 0,
   };
 }
 
-function renderHistoryPaneModel(state) {
-  const rows = (state && Array.isArray(state.history) ? state.history : []).map((ev) => ({
-    ts: ev.ts,
-    tool: ev.tool,
-    hit_count: ev.hit_count,
-    categories: ev.categories,
-    route_model: ev.route_model,
-    blocked_reason: ev.blocked_reason,
-    local_only_locked: ev.local_only_locked,
-  }));
-  return {
-    open: Boolean(state && state.paneOpen),
-    title: 'syki::gate — Recent Events (Max 20, No Plaintext)',
-    rows,
-  };
+export async function pollOnce($, state, baseUrl, tokenPath) {
+  try {
+    if (!$ || !$.http || typeof $.http.fetch !== 'function') return;
+
+    const healthResp = await $.http.fetch(`${baseUrl}/health`);
+    if (!healthResp || !healthResp.ok) {
+      state.connected = false;
+      return;
+    }
+    const healthJson = await healthResp.json().catch(() => null);
+    state.connected = true;
+    state.layer2Ready = Boolean(healthJson && healthJson.layer2_ready);
+
+    if (!state.cachedToken) {
+      state.cachedToken = await readSessionToken($, tokenPath);
+    }
+    if (!state.cachedToken) {
+      state.connected = false;
+      return;
+    }
+
+    let evResp = await $.http.fetch(`${baseUrl}/v1/events/recent`, {
+      headers: { Authorization: `Bearer ${state.cachedToken}` },
+    });
+
+    if (evResp && evResp.status === 401) {
+      state.cachedToken = await readSessionToken($, tokenPath);
+      if (!state.cachedToken) {
+        state.connected = false;
+        return;
+      }
+      evResp = await $.http.fetch(`${baseUrl}/v1/events/recent`, {
+        headers: { Authorization: `Bearer ${state.cachedToken}` },
+      });
+    }
+
+    if (!evResp || !evResp.ok) {
+      if (evResp && evResp.status === 401) {
+        state.connected = false;
+      }
+      return;
+    }
+
+    const data = await evResp.json().catch(() => null);
+    if (data && Array.isArray(data.events)) {
+      applyRecentEvents(state, data.events);
+    }
+  } catch (_) {
+    state.connected = false;
+  }
 }
 
 /**
- * Claude Code / Desktop Mod entrypoint.
- * Strictly read-only: renders status band above prompt and handles `/syki-gate` command.
- * Never mutates prompts or outbound payloads, and never throws uncaught exceptions.
+ * Official Claude Code Mods entrypoint.
+ * Uses `on(...)` and `$` APIs exclusively; never throws uncaught exceptions.
  */
-function register(api, options) {
+export function register(on, options) {
   const state = createGateState();
-  let stopped = false;
+  const baseUrl = (options && options.baseUrl) || DEFAULT_BASE_URL;
+  const pollMs = (options && options.pollIntervalMs) || POLL_INTERVAL_MS;
+  let stopTimer = null;
+
+  const invalidateUi = ($) => {
+    try {
+      if ($ && $.ui && typeof $.ui.invalidate === 'function') {
+        $.ui.invalidate('ui.render');
+      }
+    } catch (_) {}
+  };
 
   try {
-    const baseUrl = (options && options.baseUrl) || DEFAULT_BASE_URL;
-    const tokenPath = (options && options.tokenPath) || getDefaultTokenPath();
-    const fetchImpl = (options && options.fetch) || globalThis.fetch;
+    if (typeof on !== 'function') return { state };
 
-    const triggerRender = () => {
+    on('session.start', async ($, e, next) => {
       try {
-        if (api && typeof api.requestRender === 'function') {
-          api.requestRender();
+        if ($ && $.command && typeof $.command.register === 'function') {
+          await $.command
+            .register({
+              name: 'syki-gate',
+              description: 'Toggle syki::gate recent events pane',
+            })
+            .catch(() => {});
         }
-      } catch (_) {}
-    };
 
-    const pollHealth = async () => {
-      try {
-        if (typeof fetchImpl !== 'function') return;
-        const resp = await fetchImpl(`${baseUrl}/health`);
-        if (resp && resp.ok) {
-          const data = await resp.json().catch(() => null);
-          state.connected = true;
-          state.layer2Ready = Boolean(data && data.layer2_ready);
-        } else {
-          state.connected = false;
-        }
-      } catch (_) {
-        state.connected = false;
-      }
-      triggerRender();
-    };
+        const tokenPath = resolveTokenPath($, options);
+        await pollOnce($, state, baseUrl, tokenPath);
+        invalidateUi($);
 
-    const connectSse = async () => {
-      let retryMs = 1500;
-      while (!stopped) {
-        try {
-          if (typeof fetchImpl !== 'function') break;
-          await pollHealth();
-          const token = readSessionToken(tokenPath);
-          if (!token) {
-            state.connected = false;
-            triggerRender();
-            await new Promise((r) => setTimeout(r, retryMs));
-            continue;
-          }
-
-          const resp = await fetchImpl(`${baseUrl}/v1/events`, {
-            headers: { Authorization: `Bearer ${token}` },
+        if ($ && $.clock && typeof $.clock.every === 'function') {
+          stopTimer = $.clock.every(pollMs, async () => {
+            try {
+              await pollOnce($, state, baseUrl, tokenPath);
+              invalidateUi($);
+            } catch (_) {}
           });
-
-          if (!resp || resp.status === 401) {
-            // Re-read token on next iteration
-            state.connected = false;
-            triggerRender();
-            await new Promise((r) => setTimeout(r, 500));
-            continue;
-          }
-          if (!resp.ok || !resp.body || typeof resp.body.getReader !== 'function') {
-            state.connected = false;
-            triggerRender();
-            await new Promise((r) => setTimeout(r, retryMs));
-            continue;
-          }
-
-          state.connected = true;
-          retryMs = 1500;
-          triggerRender();
-
-          const reader = resp.body.getReader();
-          const decoder = new TextDecoder();
-          let buf = '';
-          while (!stopped) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            buf += decoder.decode(value, { stream: true });
-            let nl;
-            while ((nl = buf.indexOf('\n')) !== -1) {
-              const line = buf.slice(0, nl);
-              buf = buf.slice(nl + 1);
-              const ev = parseSseEventLine(line);
-              if (ev) {
-                pushEvent(state, ev);
-                triggerRender();
-              }
-            }
-          }
-        } catch (_) {
-          state.connected = false;
-          triggerRender();
         }
-        if (!stopped) {
-          await new Promise((r) => setTimeout(r, retryMs));
-          retryMs = Math.min(retryMs * 2, 10000);
+      } catch (_) {}
+      return typeof next === 'function' ? next(e) : undefined;
+    });
+
+    on('command.run', { command: 'syki-gate' }, async ($) => {
+      try {
+        state.paneOpen = !state.paneOpen;
+        if (state.paneOpen && $ && $.ui && typeof $.ui.open === 'function') {
+          await $.ui
+            .open({ requestId: PANE_REQUEST_ID, title: 'syki::gate' })
+            .catch(() => {});
         }
+        invalidateUi($);
+      } catch (_) {}
+    });
+
+    on('ui.render', { component: 'AbovePrompt' }, ($, e, next) => {
+      try {
+        const { Box, Text } = $.ui.resolve(e);
+        const m = buildAbovePromptModel(state);
+        const children = [Text({ color: m.color, bold: true }, m.badge)];
+        for (const pill of m.pills) {
+          children.push(Text({ color: pill.color }, `[${pill.label}]`));
+        }
+        if (m.hitCount > 0) {
+          children.push(Text({ color: '#9ca3af' }, `hits:${m.hitCount}`));
+        }
+        if (m.routeModel) {
+          children.push(Text({ color: '#60a5fa' }, `Route:${m.routeModel}`));
+        }
+        if (m.localOnlyLocked) {
+          children.push(Text({ color: '#f59e0b', bold: true }, 'Local-Only'));
+        }
+        return Box({ flexDirection: 'row', gap: 1 }, ...children);
+      } catch (_) {
+        return typeof next === 'function' ? next(e) : undefined;
       }
-    };
+    });
 
-    if (api && typeof api.on === 'function') {
-      api.on('ui.render', (ctx) => {
-        try {
-          const band = renderBandModel(state);
-          const pane = state.paneOpen ? renderHistoryPaneModel(state) : null;
-          if (ctx && typeof ctx.renderBandAbovePrompt === 'function') {
-            ctx.renderBandAbovePrompt(band);
-          }
-          if (pane && ctx && typeof ctx.renderPanel === 'function') {
-            ctx.renderPanel(pane);
-          }
-          return { band, pane };
-        } catch (_) {
-          return null;
-        }
-      });
-
-      api.on('command:/syki-gate', () => {
-        try {
-          state.paneOpen = !state.paneOpen;
-          triggerRender();
-          return renderHistoryPaneModel(state);
-        } catch (_) {
-          return null;
-        }
-      });
-    }
-
-    if (api && typeof api.registerCommand === 'function') {
+    on('ui.render', { component: 'Pane' }, ($, e, next) => {
+      if (!e || e.requestId !== PANE_REQUEST_ID) {
+        return typeof next === 'function' ? next(e) : undefined;
+      }
       try {
-        api.registerCommand('syki-gate', () => {
-          try {
-            state.paneOpen = !state.paneOpen;
-            triggerRender();
-            return renderHistoryPaneModel(state);
-          } catch (_) {
-            return null;
-          }
+        const { Box, Text } = $.ui.resolve(e);
+        const rows = state.history.map((ev) => {
+          const cats = ev.categories.length > 0 ? ev.categories.join(',') : '-';
+          const route = ev.route_model ? ` -> ${ev.route_model}` : '';
+          const block = ev.blocked_reason ? ` [BLOCKED: ${ev.blocked_reason}]` : '';
+          const lock = ev.local_only_locked ? ' [Local-Only]' : '';
+          return Text(
+            { color: ev.blocked_reason ? '#ef4444' : '#e5e7eb' },
+            `${ev.ts} | ${ev.tool} | hits:${ev.hit_count} | ${cats}${route}${block}${lock}`,
+          );
         });
-      } catch (_) {}
-    }
-
-    if (api && typeof api.onUnmount === 'function') {
-      try {
-        api.onUnmount(() => {
-          stopped = true;
-        });
-      } catch (_) {}
-    }
-
-    if (!options || options.autoStart !== false) {
-      Promise.resolve()
-        .then(() => connectSse())
-        .catch(() => {});
-    }
-  } catch (_) {
-    // Never propagate errors out of register()
-  }
+        if (rows.length === 0) {
+          rows.push(Text({ color: '#9ca3af' }, 'No recent gate events.'));
+        }
+        return Box(
+          { flexDirection: 'column', gap: 0 },
+          Text({ bold: true, color: '#10b981' }, 'syki::gate — Recent Events (Max 20, No Plaintext)'),
+          ...rows,
+        );
+      } catch (_) {
+        return typeof next === 'function' ? next(e) : undefined;
+      }
+    });
+  } catch (_) {}
 
   return {
     state,
     stop: () => {
-      stopped = true;
+      try {
+        if (typeof stopTimer === 'function') stopTimer();
+      } catch (_) {}
     },
   };
 }
 
-register.default = register;
-
-module.exports = {
-  DEFAULT_BASE_URL,
-  MAX_HISTORY,
-  CATEGORY_COLORS,
-  getDefaultTokenPath,
-  readSessionToken,
-  parseSseEventLine,
-  createGateState,
-  pushEvent,
-  formatCategoryPills,
-  renderBandModel,
-  renderHistoryPaneModel,
-  register,
-};
+export default register;

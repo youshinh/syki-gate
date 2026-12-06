@@ -1,126 +1,237 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import mod from '../hooks/register.js';
-
-const {
-  parseSseEventLine,
+import {
+  PANE_REQUEST_ID,
+  applyRecentEvents,
+  buildAbovePromptModel,
   createGateState,
-  pushEvent,
-  formatCategoryPills,
-  renderBandModel,
-  renderHistoryPaneModel,
-  readSessionToken,
+  normalizeEvent,
+  pollOnce,
   register,
-} = mod;
+  resolveTokenPath,
+} from '../hooks/register.js';
 
-test('parseSseEventLine strips raw plaintext and extracts metadata only', () => {
-  const line =
-    'data: {"ts":1796570000,"tool":"/v1/messages","hit_count":3,"categories":["ORG","PER"],"route_model":"syki-lite","local_only_locked":true,"raw_text":"SECRET_SHOULD_NOT_KEEP"}';
-  const ev = parseSseEventLine(line);
-  assert.equal(ev.ts, 1796570000);
-  assert.equal(ev.tool, '/v1/messages');
-  assert.equal(ev.hit_count, 3);
-  assert.deepEqual(ev.categories, ['ORG', 'PER']);
-  assert.equal(ev.route_model, 'syki-lite');
-  assert.equal(ev.local_only_locked, true);
-  assert.equal('raw_text' in ev, false);
+function makeMockHarness({ env = {}, files = {}, fetchImpl } = {}) {
+  const handlers = [];
+  const registeredCommands = [];
+  const openedPanes = [];
+  let invalidatedCount = 0;
+  let timerCb = null;
 
-  // Invalid / [DONE] / non-data lines return null safely
-  assert.equal(parseSseEventLine('data: [DONE]'), null);
-  assert.equal(parseSseEventLine('data: {broken-json'), null);
-  assert.equal(parseSseEventLine(': keepalive'), null);
-});
+  const on = (eventName, filterOrFn, maybeFn) => {
+    if (typeof filterOrFn === 'function') {
+      handlers.push({ eventName, filter: null, fn: filterOrFn });
+    } else {
+      handlers.push({ eventName, filter: filterOrFn, fn: maybeFn });
+    }
+  };
 
-test('event aggregation caps at 20 and formats category pills & band states', () => {
-  const state = createGateState();
+  const Box = (props, ...children) => ({ type: 'Box', props, children });
+  const Text = (props, text) => ({ type: 'Text', props, text });
 
-  // Disconnected state
-  const offBand = renderBandModel(state);
-  assert.equal(offBand.tone, 'muted');
-  assert.ok(offBand.text.includes('OFF'));
-
-  // Connected normal + pills + route + localOnlyLocked
-  state.connected = true;
-  for (let i = 0; i < 25; i++) {
-    pushEvent(state, {
-      ts: 1000 + i,
-      tool: '/v1/messages',
-      hit_count: 3,
-      categories: ['ORG', 'ORG', 'PER'],
-      route_model: 'claude-haiku-4-5-20251001',
-      blocked_reason: null,
-      local_only_locked: i === 24,
-    });
-  }
-  assert.equal(state.history.length, 20);
-  assert.equal(state.localOnlyLocked, true);
-
-  const pills = formatCategoryPills(['ORG', 'ORG', 'PER']);
-  assert.equal(pills[0].label, 'ORG×2');
-  assert.equal(pills[1].label, 'PER');
-
-  const band = renderBandModel(state);
-  assert.equal(band.badge, 'syki::gate ON');
-  assert.ok(band.text.includes('ORG×2'));
-  assert.ok(band.text.includes('Route:claude-haiku-4-5-20251001'));
-  assert.ok(band.text.includes('Local-Only'));
-
-  // Layer 0 blocked -> red danger warning
-  pushEvent(state, {
-    ts: 2000,
-    tool: '/v1/messages',
-    hit_count: 1,
-    categories: ['KEY'],
-    route_model: null,
-    blocked_reason: 'layer0_secret_detected',
-    local_only_locked: false,
-  });
-  const dangerBand = renderBandModel(state);
-  assert.equal(dangerBand.tone, 'danger');
-  assert.equal(dangerBand.color, '#ef4444');
-  assert.ok(dangerBand.text.includes('BLOCKED'));
-});
-
-test('register handles /syki-gate command, missing token, and throwing UI callbacks without throwing', () => {
-  const missing = readSessionToken(path.join(os.tmpdir(), 'nonexistent-syki-token-12345'));
-  assert.equal(missing, null);
-
-  const tmpTok = path.join(os.tmpdir(), `syki-mod-test-${Date.now()}.token`);
-  fs.writeFileSync(tmpTok, '  dummy-token-value  ', 'utf8');
-  assert.equal(readSessionToken(tmpTok), 'dummy-token-value');
-  fs.unlinkSync(tmpTok);
-
-  const handlers = {};
-  const throwingApi = {
-    on(name, fn) {
-      handlers[name] = fn;
+  const $ = {
+    env: {
+      get: (k) => (Object.prototype.hasOwnProperty.call(env, k) ? env[k] : undefined),
     },
-    requestRender() {
-      throw new Error('UI render failure');
+    fs: {
+      read: async (p) => {
+        if (!Object.prototype.hasOwnProperty.call(files, p)) {
+          throw new Error(`ENOENT: ${p}`);
+        }
+        return files[p];
+      },
     },
-    registerCommand(name, fn) {
-      handlers[`cmd:${name}`] = fn;
+    http: {
+      fetch: fetchImpl || (async () => ({ ok: false, status: 503 })),
+    },
+    clock: {
+      every: (_ms, cb) => {
+        timerCb = cb;
+        return () => {
+          timerCb = null;
+        };
+      },
+    },
+    command: {
+      register: async (cmd) => {
+        registeredCommands.push(cmd);
+      },
+    },
+    ui: {
+      resolve: () => ({ Box, Text }),
+      open: async (opts) => {
+        openedPanes.push(opts);
+      },
+      invalidate: () => {
+        invalidatedCount += 1;
+      },
     },
   };
 
-  const handle = register(throwingApi, { autoStart: false, tokenPath: tmpTok });
-  // Must not throw even when ctx.renderBandAbovePrompt throws
-  const res = handlers['ui.render']({
-    renderBandAbovePrompt() {
-      throw new Error('boom');
+  const findHandler = (eventName, filterMatch) =>
+    handlers.find(
+      (h) =>
+        h.eventName === eventName &&
+        (!filterMatch ||
+          (h.filter &&
+            Object.entries(filterMatch).every(([k, v]) => h.filter[k] === v))),
+    );
+
+  return {
+    on,
+    $,
+    registeredCommands,
+    openedPanes,
+    getInvalidatedCount: () => invalidatedCount,
+    triggerTimer: () => (timerCb ? timerCb() : undefined),
+    findHandler,
+  };
+}
+
+test('resolveTokenPath matches win_sec.rs precedence and normalizeEvent strips raw text', () => {
+  const h1 = makeMockHarness({
+    env: { SYKI_GATE_TOKEN_PATH: '/custom/tok', LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local' },
+  });
+  assert.equal(resolveTokenPath(h1.$, {}), '/custom/tok');
+
+  const h2 = makeMockHarness({
+    env: { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local\\' },
+  });
+  assert.equal(resolveTokenPath(h2.$, {}), 'C:\\Users\\u\\AppData\\Local\\syki-gate\\session.token');
+
+  const h3 = makeMockHarness({ env: { TMPDIR: '/var/tmp/' } });
+  assert.equal(resolveTokenPath(h3.$, {}), '/var/tmp/syki-gate/session.token');
+
+  const ev = normalizeEvent({
+    ts: 1796570000,
+    tool: '/v1/messages',
+    hit_count: 2,
+    categories: ['ORG', 'PER'],
+    route_model: 'syki-lite',
+    local_only_locked: true,
+    raw_text: 'SECRET_MUST_NOT_SURVIVE',
+  });
+  assert.equal('raw_text' in ev, false);
+  assert.equal(ev.local_only_locked, true);
+
+  const st = createGateState();
+  applyRecentEvents(st, Array.from({ length: 25 }, (_, i) => ({ ts: i, tool: 't', hit_count: 1, categories: ['ORG'] })));
+  assert.equal(st.history.length, 20);
+});
+
+test('session.start, command.run, AbovePrompt, Pane, 401 retry, and other requestId passthrough', async () => {
+  let tokenReads = 0;
+  const tokPath = 'C:\\Users\\u\\AppData\\Local\\syki-gate\\session.token';
+  const files = { [tokPath]: 'stale-token' };
+  let authed = false;
+
+  const h = makeMockHarness({
+    env: { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local' },
+    files,
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/health')) {
+        return { ok: true, status: 200, json: async () => ({ status: 'ok', layer2_ready: true }) };
+      }
+      if (url.endsWith('/v1/events/recent')) {
+        const auth = init?.headers?.Authorization;
+        if (auth === 'Bearer stale-token') {
+          tokenReads += 1;
+          files[tokPath] = 'fresh-token';
+          return { ok: false, status: 401 };
+        }
+        if (auth === 'Bearer fresh-token') {
+          authed = true;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              events: [
+                {
+                  ts: 1796570001,
+                  tool: '/v1/messages',
+                  hit_count: 3,
+                  categories: ['ORG', 'ORG', 'PER'],
+                  route_model: 'claude-haiku-4-5-20251001',
+                  local_only_locked: true,
+                },
+              ],
+            }),
+          };
+        }
+      }
+      return { ok: false, status: 500 };
     },
   });
-  assert.equal(res, null);
 
-  // /syki-gate toggles paneOpen safely
-  const pane1 = handlers['cmd:syki-gate']();
-  assert.equal(pane1.open, true);
-  assert.deepEqual(renderHistoryPaneModel(handle.state).rows, []);
-  const pane2 = handlers['cmd:syki-gate']();
-  assert.equal(pane2.open, false);
+  const modHandle = register(h.on);
 
-  handle.stop();
+  // 1. session.start registers command, polls /health + /v1/events/recent with 401 token refresh
+  const startHandler = h.findHandler('session.start');
+  let nextCalled = false;
+  await startHandler.fn(h.$, { sessionId: 's1' }, () => {
+    nextCalled = true;
+    return 'next-ok';
+  });
+  assert.equal(nextCalled, true);
+  assert.equal(tokenReads, 1);
+  assert.equal(authed, true);
+  assert.equal(h.registeredCommands[0].name, 'syki-gate');
+  assert.equal(modHandle.state.connected, true);
+  assert.equal(modHandle.state.localOnlyLocked, true);
+
+  // 2. AbovePrompt renders colored pills + Route + Local-Only
+  const aboveHandler = h.findHandler('ui.render', { component: 'AbovePrompt' });
+  const tree = aboveHandler.fn(h.$, { component: 'AbovePrompt' }, () => 'fallback');
+  assert.equal(tree.type, 'Box');
+  const texts = tree.children.map((c) => c.text);
+  assert.ok(texts.includes('syki::gate ON'));
+  assert.ok(texts.includes('[ORG×2]'));
+  assert.ok(texts.includes('[PER]'));
+  assert.ok(texts.includes('Route:claude-haiku-4-5-20251001'));
+  assert.ok(texts.includes('Local-Only'));
+
+  // 3. command.run opens syki-gate-history pane
+  const cmdHandler = h.findHandler('command.run', { command: 'syki-gate' });
+  await cmdHandler.fn(h.$);
+  assert.equal(h.openedPanes.length, 1);
+  assert.equal(h.openedPanes[0].requestId, PANE_REQUEST_ID);
+
+  // 4. Pane handler renders syki-gate-history and passes through other requestIds to next(e)
+  const paneHandler = h.findHandler('ui.render', { component: 'Pane' });
+  let otherPassed = false;
+  const otherRes = paneHandler.fn(h.$, { component: 'Pane', requestId: 'other-mod-pane' }, (ev) => {
+    otherPassed = true;
+    return ev.requestId;
+  });
+  assert.equal(otherPassed, true);
+  assert.equal(otherRes, 'other-mod-pane');
+
+  const ownPane = paneHandler.fn(h.$, { component: 'Pane', requestId: PANE_REQUEST_ID }, () => null);
+  assert.equal(ownPane.type, 'Box');
+  assert.ok(ownPane.children.some((c) => c.text.includes('ORG,ORG,PER')));
+
+  modHandle.stop();
+});
+
+test('fail-safe fallback when serve is down or ui.resolve throws', async () => {
+  const h = makeMockHarness({
+    fetchImpl: async () => {
+      throw new Error('ECONNREFUSED');
+    },
+  });
+  const modHandle = register(h.on);
+  await pollOnce(h.$, modHandle.state, 'http://127.0.0.1:8787', '/missing');
+  const off = buildAbovePromptModel(modHandle.state);
+  assert.equal(off.tone, 'muted');
+  assert.ok(off.badge.includes('OFF'));
+
+  // Throwing ui.resolve falls back to next(e) without throwing
+  h.$.ui.resolve = () => {
+    throw new Error('UI broken');
+  };
+  const aboveHandler = h.findHandler('ui.render', { component: 'AbovePrompt' });
+  const fb = aboveHandler.fn(h.$, { component: 'AbovePrompt' }, () => 'safe-fallback');
+  assert.equal(fb, 'safe-fallback');
+
+  modHandle.stop();
 });

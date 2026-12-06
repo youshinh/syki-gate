@@ -9,7 +9,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,8 @@ use syki_gate_wire::anthropic_to_openai::{
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
 use tokio_stream::wrappers::ReceiverStream;
 
+const MAX_RECENT_EVENTS: usize = 20;
+
 pub struct AppState {
     pub config: SykiGateConfig,
     pub bound_port: u16,
@@ -47,6 +49,7 @@ pub struct AppState {
     pub cache: Mutex<SpanCache>,
     pub dict_hash: [u8; 32],
     pub events_tx: broadcast::Sender<String>,
+    pub recent_events: Mutex<VecDeque<Value>>,
     pub http_client: reqwest::Client,
 }
 
@@ -79,6 +82,7 @@ impl AppState {
             cache: Mutex::new(cache),
             dict_hash,
             events_tx,
+            recent_events: Mutex::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)),
             http_client,
         })
     }
@@ -163,6 +167,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/health", get(handle_health))
         .route("/mcp", post(handle_mcp))
         .route("/v1/events", get(handle_events))
+        .route("/v1/events/recent", get(handle_events_recent))
         .route("/v1/messages", post(handle_anthropic_messages))
         .route("/v1/messages/count_tokens", post(handle_anthropic_count_tokens))
         .layer(middleware::from_fn_with_state(state.clone(), host_origin_guard))
@@ -200,6 +205,23 @@ async fn handle_events(
         .into_response()
 }
 
+async fn handle_events_recent(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_bearer(&headers, &state.session_token) {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+
+    let events: Vec<Value> = state
+        .recent_events
+        .lock()
+        .map(|q| q.iter().cloned().collect())
+        .unwrap_or_default();
+
+    Json(json!({ "events": events })).into_response()
+}
+
 fn emit_event(state: &AppState, tool: &str, hit_count: usize, categories: &[String]) {
     emit_event_meta(state, tool, hit_count, categories, None, None, false);
 }
@@ -231,7 +253,14 @@ fn emit_event_meta(
     if local_only_locked {
         obj.insert("local_only_locked".to_string(), json!(true));
     }
-    let _ = state.events_tx.send(Value::Object(obj).to_string());
+    let event_val = Value::Object(obj);
+    if let Ok(mut q) = state.recent_events.lock() {
+        q.push_front(event_val.clone());
+        while q.len() > MAX_RECENT_EVENTS {
+            q.pop_back();
+        }
+    }
+    let _ = state.events_tx.send(event_val.to_string());
 }
 
 fn parse_preset(val: Option<&Value>, default_preset: FilterPreset) -> EnabledGroups {

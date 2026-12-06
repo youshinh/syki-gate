@@ -53,9 +53,11 @@ async fn test_host_origin_403_and_unauth_401_and_notification_202() {
             .send_string(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
         assert!(matches!(r_unauth, Err(ureq::Error::Status(401, _))));
 
-        // 4. Unauthenticated /v1/events -> 401 Unauthorized
+        // 4. Unauthenticated /v1/events and /v1/events/recent -> 401 Unauthorized
         let r_sse_unauth = ureq::get(&format!("{base}/v1/events")).call();
         assert!(matches!(r_sse_unauth, Err(ureq::Error::Status(401, _))));
+        let r_recent_unauth = ureq::get(&format!("{base}/v1/events/recent")).call();
+        assert!(matches!(r_recent_unauth, Err(ureq::Error::Status(401, _))));
 
         // 5. Notification (no `id`) -> 202 Accepted with empty body
         let r_notif = ureq::post(&format!("{base}/mcp"))
@@ -92,6 +94,20 @@ async fn test_host_origin_403_and_unauth_401_and_notification_202() {
         let text = v["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("[[KEY_A]]"));
         assert!(!text.contains("sk-secret1234567890123"));
+
+        // 7. Authenticated /v1/events/recent -> 200 OK with metadata only (no raw secret)
+        let r_recent = ureq::get(&format!("{base}/v1/events/recent"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .call()
+            .unwrap();
+        assert_eq!(r_recent.status(), 200);
+        let recent_body = r_recent.into_string().unwrap();
+        assert!(!recent_body.contains("sk-secret1234567890123"));
+        let recent_json: Value = serde_json::from_str(&recent_body).unwrap();
+        let events = recent_json["events"].as_array().unwrap();
+        assert!(!events.is_empty());
+        assert_eq!(events[0]["tool"], "gate_safe_read");
+        assert_eq!(events[0]["hit_count"], 1);
     })
     .await;
 
