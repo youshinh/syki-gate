@@ -63,6 +63,29 @@ Copy-Item syki-gate.example.toml syki-gate.toml
 }
 ```
 
+**Status Mod (`plugins/syki-gate-mod`)**
+
+Displays the protection band above the prompt and adds `/syki-gate` (recent 20 metadata-only events).
+
+```powershell
+# Load plugin from ./plugins/syki-gate-mod
+node --test plugins/syki-gate-mod/tests/register.test.mjs
+```
+
+---
+
+## Routing (`syki-gate.toml`)
+
+```toml
+[routing]
+enabled = true
+block_on_layer0_secret = true
+offload_target = "local_openai" # or "same_wire"
+offload_no_tools_max_tokens = 1024
+local_openai_url = "http://127.0.0.1:8080/v1/chat/completions"
+local_model = "syki-lite"
+```
+
 ---
 
 ## Workspace
