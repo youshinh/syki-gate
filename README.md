@@ -30,7 +30,7 @@ Pseudonymizes sensitive entities on-device before requests leave `127.0.0.1`, an
 
 ## Model & Quick Start
 
-1. Place the `syki-filter` model files (`model_int8_full.onnx`, `tokenizer.json`, `manifest.json` from Hugging Face: `youshinh/syki-filter`) into `model_dir` (default: `C:\Users\yoush\Documents\syki-lite\tools\pii\hf_release`).
+1. Download the `syki-filter` model files (`model_int8_full.onnx`, `tokenizer.json`, `manifest.json`) from Hugging Face ([youshinh/syki-filter](https://huggingface.co/youshinh/syki-filter)) and place them into `model_dir` (default: `./models/syki-filter`).
    - When `enable_layer2 = true` and `preset = "strict"`, `syki-gate serve` requires `model_dir` and `onnxruntime.dll` (Fail-Closed).
 2. Build and run:
 

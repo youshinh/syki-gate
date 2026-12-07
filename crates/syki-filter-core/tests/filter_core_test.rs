@@ -257,11 +257,16 @@ fn test_layer2_helpers_bio_honorifics_and_utf16() {
 
 #[test]
 fn test_live_model_sliding_window_512_boundary_and_fail_closed_sha() {
-    use std::path::Path;
     use syki_filter_core::layer2_ort::{PiiEngine, PiiEngineConfig};
 
-    let model_dir = Path::new(r"C:\Users\yoush\Documents\syki-lite\tools\pii\hf_release");
-    let ort_dll = Path::new(r"C:\Users\yoush\Documents\syki-gate\target\release\onnxruntime.dll");
+    let model_dir_buf = std::env::var_os("SYKI_MODEL_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("models/syki-filter"));
+    let ort_dll_buf = std::env::var_os("SYKI_ORT_DLL")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("../../target/release/onnxruntime.dll"));
+    let model_dir = model_dir_buf.as_path();
+    let ort_dll = ort_dll_buf.as_path();
     if !model_dir.join("model_int8_full.onnx").is_file() || !ort_dll.is_file() {
         return;
     }

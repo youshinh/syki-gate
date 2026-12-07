@@ -222,7 +222,7 @@ fn default_anthropic_upstream() -> String {
 }
 
 fn default_model_dir() -> PathBuf {
-    PathBuf::from(r"C:\Users\yoush\Documents\syki-lite\tools\pii\hf_release")
+    PathBuf::from("models/syki-filter")
 }
 
 fn default_ort_expected_sha256() -> Option<String> {
