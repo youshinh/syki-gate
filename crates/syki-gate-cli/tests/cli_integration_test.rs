@@ -218,6 +218,7 @@ async fn test_v1_mode_and_mcp_gate_set_mode() {
     let cfg = SykiGateConfig {
         preset: FilterPreset::Standard,
         enable_layer2: false,
+        allow_bypass_pii: true,
         ..Default::default()
     };
     let token = "tok-mode-test";

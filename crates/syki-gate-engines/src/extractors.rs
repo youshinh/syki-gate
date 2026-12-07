@@ -124,6 +124,12 @@ pub fn validate_safe_path(
     }
 
     let size = meta.len();
+    if policy.reject_hardlinks && is_hardlinked(&canon_target)? {
+        return Err(GateError::PathDenied(format!(
+            "Hardlinked file rejected (Fail-Closed): {}",
+            canon_target.display()
+        )));
+    }
     let limit = if is_xlsx {
         policy.max_xlsx_bytes
     } else {
@@ -202,8 +208,8 @@ fn extract_text(path: &Path, policy: &AttachmentPolicy) -> Result<ExtractedAttac
             limit: policy.max_text_bytes,
         });
     }
-    let text = String::from_utf8(buf)
-        .map_err(|e| GateError::Extraction(format!("Invalid UTF-8 in {}: {e}", path.display())))?;
+    let text = decode_text_bytes(&buf)
+        .ok_or_else(|| GateError::Extraction(format!("Unsupported/invalid text encoding in {}", path.display())))?;
 
     Ok(ExtractedAttachment {
         blocks: vec![Block::text("file", text)],
@@ -211,6 +217,80 @@ fn extract_text(path: &Path, policy: &AttachmentPolicy) -> Result<ExtractedAttac
         has_hidden_sheets: false,
         has_comments: false,
     })
+}
+
+fn is_hardlinked(path: &Path) -> Result<bool, GateError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let file = File::open(path)?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+        if ok == 0 {
+            return Err(GateError::PathDenied(format!(
+                "GetFileInformationByHandle failed (Fail-Closed): {}",
+                path.display()
+            )));
+        }
+        if info.nNumberOfLinks > 1 {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path)?;
+        Ok(meta.nlink() > 1)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = path;
+        Ok(false)
+    }
+}
+
+fn decode_text_bytes(buf: &[u8]) -> Option<String> {
+    if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(&buf[3..]).ok().map(|s| s.to_string());
+    }
+    if buf.starts_with(&[0xFF, 0xFE]) {
+        let (cow, _, err) = encoding_rs::UTF_16LE.decode(&buf[2..]);
+        return (!err).then(|| cow.into_owned());
+    }
+    if buf.starts_with(&[0xFE, 0xFF]) {
+        let (cow, _, err) = encoding_rs::UTF_16BE.decode(&buf[2..]);
+        return (!err).then(|| cow.into_owned());
+    }
+    if let Ok(s) = std::str::from_utf8(buf) {
+        return Some(s.to_string());
+    }
+    // Heuristic UTF-16 without BOM (lots of zero bytes in even/odd lanes)
+    if buf.len() >= 4 && buf.len() % 2 == 0 {
+        let even_zeros = buf.iter().step_by(2).filter(|&&b| b == 0).count();
+        let odd_zeros = buf.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+        let half = buf.len() / 2;
+        if odd_zeros > half / 3 && even_zeros < odd_zeros / 2 {
+            let (cow, _, err) = encoding_rs::UTF_16LE.decode(buf);
+            if !err {
+                return Some(cow.into_owned());
+            }
+        }
+        if even_zeros > half / 3 && odd_zeros < even_zeros / 2 {
+            let (cow, _, err) = encoding_rs::UTF_16BE.decode(buf);
+            if !err {
+                return Some(cow.into_owned());
+            }
+        }
+    }
+    let (cow, _, err) = encoding_rs::SHIFT_JIS.decode(buf);
+    if !err {
+        return Some(cow.into_owned());
+    }
+    None
 }
 
 fn inspect_xlsx_archive(
@@ -268,11 +348,17 @@ fn extract_xlsx(path: &Path, policy: &AttachmentPolicy) -> Result<ExtractedAttac
         .saturating_mul(8)
         .min(MAX_XLSX_UNCOMPRESSED_HARD_CAP);
     let has_comments = inspect_xlsx_archive(&zip_bytes, max_uncompressed)?;
+    let hidden_sheet_rc = if !policy.allow_hidden_rows {
+        collect_xlsx_hidden_rows_cols(&zip_bytes)
+    } else {
+        Vec::new()
+    };
 
     let mut workbook: Xlsx<_> = open_workbook_from_rs(Cursor::new(zip_bytes))
         .map_err(|e| GateError::Extraction(format!("Failed to open xlsx: {e}")))?;
 
     let mut has_hidden_sheets = false;
+    let mut has_hidden_rc = false;
     let mut warnings = Vec::new();
     if has_comments {
         warnings.push("XLSX comments detected (not extracted)".to_string());
@@ -283,19 +369,31 @@ fn extract_xlsx(path: &Path, policy: &AttachmentPolicy) -> Result<ExtractedAttac
     let mut total_rows: usize = 0;
     let mut total_chars: usize = 0;
 
-    for meta in sheets {
+    for (sheet_idx, meta) in sheets.into_iter().enumerate() {
         if meta.visible != SheetVisible::Visible {
             has_hidden_sheets = true;
             if !policy.allow_hidden_sheets {
                 continue;
             }
         }
+        let (hidden_rows, hidden_cols) = hidden_sheet_rc
+            .get(sheet_idx)
+            .map(|(r, c)| (r.as_slice(), c.as_slice()))
+            .unwrap_or((&[], &[]));
+        if !hidden_rows.is_empty() || !hidden_cols.is_empty() {
+            has_hidden_rc = true;
+        }
         let range = workbook
             .worksheet_range(&meta.name)
             .map_err(|e| GateError::Extraction(format!("Sheet '{}' read error: {e}", meta.name)))?;
+        let (start_r, start_c) = range.start().unwrap_or((0, 0));
 
         let mut lines = Vec::new();
         for (r_idx, row) in range.rows().enumerate() {
+            let row_1based = start_r as usize + r_idx + 1;
+            if hidden_rows.contains(&row_1based) {
+                continue;
+            }
             total_rows += 1;
             if total_rows > MAX_XLSX_ROWS {
                 return Err(GateError::FileTooLarge {
@@ -305,7 +403,9 @@ fn extract_xlsx(path: &Path, policy: &AttachmentPolicy) -> Result<ExtractedAttac
             }
             let cells: Vec<String> = row
                 .iter()
-                .map(|c| match c {
+                .enumerate()
+                .filter(|(c_idx, _)| !hidden_cols.contains(&(start_c as usize + c_idx + 1)))
+                .map(|(_, c)| match c {
                     Data::Empty => String::new(),
                     Data::String(s) => s.clone(),
                     Data::Float(f) => f.to_string(),
@@ -340,6 +440,9 @@ fn extract_xlsx(path: &Path, policy: &AttachmentPolicy) -> Result<ExtractedAttac
     if has_hidden_sheets && !policy.allow_hidden_sheets {
         warnings.push("Hidden or very-hidden sheets detected and skipped".to_string());
     }
+    if has_hidden_rc && !policy.allow_hidden_rows {
+        warnings.push("Hidden rows or columns detected and skipped".to_string());
+    }
 
     Ok(ExtractedAttachment {
         blocks,
@@ -347,4 +450,64 @@ fn extract_xlsx(path: &Path, policy: &AttachmentPolicy) -> Result<ExtractedAttac
         has_hidden_sheets,
         has_comments,
     })
+}
+
+fn collect_xlsx_hidden_rows_cols(zip_bytes: &[u8]) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let Ok(mut archive) = ZipArchive::new(Cursor::new(zip_bytes)) else {
+        return Vec::new();
+    };
+    let mut sheet_names: Vec<String> = (0..archive.len())
+        .filter_map(|i| archive.by_index(i).ok().map(|e| e.name().to_string()))
+        .filter(|n| n.starts_with("xl/worksheets/sheet") && n.ends_with(".xml"))
+        .collect();
+    sheet_names.sort_by_key(|n| {
+        n.strip_prefix("xl/worksheets/sheet")
+            .and_then(|s| s.strip_suffix(".xml"))
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(usize::MAX)
+    });
+
+    let mut out = Vec::with_capacity(sheet_names.len());
+    for sname in sheet_names {
+        let mut h_rows = Vec::new();
+        let mut h_cols = Vec::new();
+        if let Ok(entry) = archive.by_name(&sname) {
+            let mut xml = String::new();
+            if entry.take(8 * 1024 * 1024).read_to_string(&mut xml).is_ok() {
+                for tag in xml.split('<') {
+                    if tag.starts_with("row ") {
+                        let end = tag.find('>').unwrap_or(tag.len());
+                        let attrs = &tag[..end];
+                        if attrs.contains("hidden=\"1\"") || attrs.contains("hidden=\"true\"") {
+                            if let Some(r) = extract_xml_attr_usize(attrs, "r") {
+                                h_rows.push(r);
+                            }
+                        }
+                    } else if tag.starts_with("col ") {
+                        let end = tag.find('>').unwrap_or(tag.len());
+                        let attrs = &tag[..end];
+                        if attrs.contains("hidden=\"1\"") || attrs.contains("hidden=\"true\"") {
+                            let min_c = extract_xml_attr_usize(attrs, "min").unwrap_or(0);
+                            let max_c = extract_xml_attr_usize(attrs, "max").unwrap_or(min_c);
+                            if min_c > 0 && max_c >= min_c && max_c - min_c < 1024 {
+                                for c in min_c..=max_c {
+                                    h_cols.push(c);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push((h_rows, h_cols));
+    }
+    out
+}
+
+fn extract_xml_attr_usize(attrs: &str, key: &str) -> Option<usize> {
+    let pat = format!("{key}=\"");
+    let pos = attrs.find(&pat)?;
+    let rest = &attrs[pos + pat.len()..];
+    let end = rest.find('"')?;
+    rest[..end].parse::<usize>().ok()
 }

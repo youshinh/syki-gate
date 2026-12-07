@@ -1,6 +1,6 @@
 use flate2::read::GzDecoder;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::io::Read;
 use syki_filter_core::placeholder::{PlaceholderFormat, IRREVERSIBLE_MASK};
@@ -40,10 +40,19 @@ pub enum MediaHandling {
     PassWithWarning,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkingHandling {
+    Keep,
+    Mask,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct PatchStats {
     pub hit_count: usize,
     pub categories: BTreeSet<String>,
+    pub category_counts: BTreeMap<String, usize>,
+    pub tokens: Vec<String>,
+    pub span_positions: Vec<(usize, usize)>,
     pub has_layer0_secret: bool,
     pub media_replaced_count: usize,
     pub media_warning: bool,
@@ -245,24 +254,38 @@ where
         return Ok(());
     }
     let spans = detect(s.clone()).await.map_err(WireError::Detection)?;
-    if spans.is_empty() {
+    if spans.is_empty() && mode != MaskMode::CommitToVault {
         return Ok(());
     }
     for sp in &spans {
         if sp.layer == Layer::Layer0 || sp.irreversible {
             stats.has_layer0_secret = true;
         }
-        stats
-            .categories
-            .insert(sp.category.token_prefix().to_string());
+        let prefix = sp.category.token_prefix().to_string();
+        stats.categories.insert(prefix);
+        if stats.span_positions.len() < 64 {
+            stats.span_positions.push((sp.start, sp.end.saturating_sub(sp.start)));
+        }
     }
     match mode {
         MaskMode::CommitToVault => {
             let res = vault.apply_spans(s, &spans);
             stats.hit_count += res.hit_count;
+            for m in res.mappings {
+                let pfx = m.category.token_prefix().to_string();
+                stats.categories.insert(pfx.clone());
+                *stats.category_counts.entry(pfx).or_insert(0) += m.count;
+                if stats.tokens.len() < 64 && !stats.tokens.contains(&m.token) {
+                    stats.tokens.push(m.token);
+                }
+            }
             *s = res.masked_text;
         }
         MaskMode::EphemeralReadOnly => {
+            for sp in &spans {
+                let pfx = sp.category.token_prefix().to_string();
+                *stats.category_counts.entry(pfx).or_insert(0) += 1;
+            }
             let (masked, hits) = overlay.apply_spans_ephemeral(s, &spans, vault);
             stats.hit_count += hits;
             *s = masked;
@@ -309,6 +332,7 @@ async fn patch_content_array<F, Fut>(
     vault: &mut SessionVault,
     mode: MaskMode,
     media: MediaHandling,
+    thinking: ThinkingHandling,
     overlay: &mut EphemeralOverlay,
     stats: &mut PatchStats,
     detect: &mut F,
@@ -325,8 +349,15 @@ where
             .to_string();
 
         match btype.as_str() {
-            "thinking" | "redacted_thinking" => {
-                // Absolute exclusion: leave thinking / redacted_thinking / signature untouched
+            "thinking" => {
+                if thinking == ThinkingHandling::Mask {
+                    if let Some(Value::String(txt)) = block.get_mut("thinking") {
+                        mask_string_in_place(txt, vault, mode, overlay, stats, detect).await?;
+                    }
+                }
+                continue;
+            }
+            "redacted_thinking" => {
                 continue;
             }
             "image" | "document" => {
@@ -440,6 +471,29 @@ pub async fn patch_outbound_request_with_policy<F, Fut>(
     vault: &mut SessionVault,
     mode: MaskMode,
     media: MediaHandling,
+    detect: F,
+) -> Result<PatchStats, WireError>
+where
+    F: FnMut(String) -> Fut + Send,
+    Fut: Future<Output = Result<Vec<DetectedSpan>, String>> + Send,
+{
+    patch_outbound_request_with_policies(
+        body,
+        vault,
+        mode,
+        media,
+        ThinkingHandling::Keep,
+        detect,
+    )
+    .await
+}
+
+pub async fn patch_outbound_request_with_policies<F, Fut>(
+    body: &mut Value,
+    vault: &mut SessionVault,
+    mode: MaskMode,
+    media: MediaHandling,
+    thinking: ThinkingHandling,
     mut detect: F,
 ) -> Result<PatchStats, WireError>
 where
@@ -456,8 +510,17 @@ where
                     .await?;
             }
             Value::Array(arr) => {
-                patch_content_array(arr, vault, mode, media, &mut overlay, &mut stats, &mut detect)
-                    .await?;
+                patch_content_array(
+                    arr,
+                    vault,
+                    mode,
+                    media,
+                    thinking,
+                    &mut overlay,
+                    &mut stats,
+                    &mut detect,
+                )
+                .await?;
             }
             _ => {}
         }
@@ -504,6 +567,7 @@ where
                             vault,
                             mode,
                             media,
+                            thinking,
                             &mut overlay,
                             &mut stats,
                             &mut detect,
@@ -541,6 +605,9 @@ fn unmask_json_leaves(val: &mut Value, vault: &mut SessionVault) {
 /// Surgically rehydrate non-streaming Anthropic JSON response (`stream: false`).
 /// Leaves `thinking`, `redacted_thinking`, `signature`, and unknown fields/blocks untouched.
 pub fn rehydrate_inbound_response(body: &mut Value, vault: &mut SessionVault) {
+    if let Some(err_obj) = body.get_mut("error") {
+        unmask_json_leaves(err_obj, vault);
+    }
     let Some(Value::Array(blocks)) = body.get_mut("content") else {
         return;
     };

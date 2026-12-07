@@ -85,7 +85,10 @@ pub struct MaskResult {
 pub struct UnmaskResult {
     pub restored_text: String,
     pub restored_count: usize,
+    /// B9: Placeholders present in the input text that were NOT found in the session mappings.
     pub missing_tokens: Vec<String>,
+    /// Tokens registered in the session that did not appear in the input text.
+    pub unused_tokens: Vec<String>,
 }
 
 pub fn collides_with_input(text: &str, candidate: &str, drift_tolerant: bool) -> bool {
@@ -204,12 +207,39 @@ pub fn mask_with_spans(
     }
 }
 
+fn find_unmatched_placeholders(text: &str) -> Vec<String> {
+    use std::sync::OnceLock;
+    static PH_RE: OnceLock<Regex> = OnceLock::new();
+    let re = PH_RE.get_or_init(|| {
+        Regex::new(r"\[\[\s*[A-Za-z]+_[A-Za-z0-9]+\s*\]\]|__SYKI_[A-Za-z]+_[A-Za-z0-9]+__")
+            .unwrap()
+    });
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for m in re.find_iter(text) {
+        let s = m.as_str().to_string();
+        if seen.insert(s.clone()) {
+            out.push(s);
+        }
+    }
+    out
+}
+
 pub fn unmask_text(text: &str, mappings: &[TokenMapping], strict: bool) -> UnmaskResult {
-    if text.is_empty() || mappings.is_empty() {
+    if text.is_empty() {
+        return UnmaskResult {
+            restored_text: String::new(),
+            restored_count: 0,
+            missing_tokens: Vec::new(),
+            unused_tokens: mappings.iter().map(|m| m.token.clone()).collect(),
+        };
+    }
+    if mappings.is_empty() {
         return UnmaskResult {
             restored_text: text.to_string(),
             restored_count: 0,
-            missing_tokens: Vec::new(),
+            missing_tokens: find_unmatched_placeholders(text),
+            unused_tokens: Vec::new(),
         };
     }
 
@@ -229,7 +259,8 @@ pub fn unmask_text(text: &str, mappings: &[TokenMapping], strict: bool) -> Unmas
         return UnmaskResult {
             restored_text: text.to_string(),
             restored_count: 0,
-            missing_tokens: Vec::new(),
+            missing_tokens: find_unmatched_placeholders(text),
+            unused_tokens: Vec::new(),
         };
     }
 
@@ -281,14 +312,16 @@ pub fn unmask_text(text: &str, mappings: &[TokenMapping], strict: bool) -> Unmas
         })
         .into_owned();
 
-    let missing_tokens = tokens
+    let unused_tokens = tokens
         .into_iter()
         .filter(|t| !seen.contains(t))
         .collect();
+    let missing_tokens = find_unmatched_placeholders(&restored_text);
 
     UnmaskResult {
         restored_text,
         restored_count,
         missing_tokens,
+        unused_tokens,
     }
 }

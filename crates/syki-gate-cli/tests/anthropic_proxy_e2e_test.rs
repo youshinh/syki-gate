@@ -1189,7 +1189,22 @@ async fn test_dynamic_mode_bypass_pii_keeps_layer0_403() {
         term: "株式会社アルファ".into(),
         category: Category::Org,
     }];
-    let (proxy_url, proxy_h) = spawn_proxy_server(up_url, dict).await;
+    let cfg = SykiGateConfig {
+        preset: FilterPreset::Strict,
+        enable_layer2: false,
+        allow_bypass_pii: true,
+        anthropic_upstream_url: up_url,
+        custom_dictionary: dict,
+        ..Default::default()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = AppState::new(cfg, port, "proxy-tok".to_string(), None);
+    let app = build_router(state);
+    let proxy_h = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let proxy_url = format!("http://127.0.0.1:{port}");
     let client = reqwest::Client::new();
 
     // 1. Switch sess-dyn to bypass_pii via POST /v1/mode

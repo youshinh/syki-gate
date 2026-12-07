@@ -113,6 +113,7 @@ fn test_path_validation_ads_outside_root_and_size_limits() {
         max_text_bytes: 10,
         max_xlsx_bytes: 20,
         allow_hidden_sheets: false,
+        ..Default::default()
     };
 
     // Allowed regular file passes

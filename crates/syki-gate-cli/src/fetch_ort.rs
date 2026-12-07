@@ -73,12 +73,9 @@ pub fn run_fetch_ort(dest_dir: Option<PathBuf>) -> Result<PathBuf, String> {
     fs::create_dir_all(&target_dir)
         .map_err(|e| format!("create_dir_all {}: {e}", target_dir.display()))?;
 
-    eprintln!("[fetch-ort] Downloading {ORT_RUNTIME_URL} ...");
-    let (zip_bytes, is_nuget) = match download_bytes(ORT_RUNTIME_URL) {
-        Ok(b) => (b, false),
-        Err(e) => {
-            eprintln!("[fetch-ort] Primary URL unavailable ({e}); falling back to official NuGet {ORT_NUGET_URL} ...");
-            let bytes = download_bytes(ORT_NUGET_URL)?;
+    eprintln!("[fetch-ort] Downloading {ORT_NUGET_URL} ...");
+    let (zip_bytes, is_nuget) = match download_bytes(ORT_NUGET_URL) {
+        Ok(bytes) => {
             let actual_pkg_sha = sha256_hex(&bytes);
             if !actual_pkg_sha.eq_ignore_ascii_case(EXPECTED_ORT_NUGET_SHA256) {
                 return Err(format!(
@@ -86,6 +83,11 @@ pub fn run_fetch_ort(dest_dir: Option<PathBuf>) -> Result<PathBuf, String> {
                 ));
             }
             (bytes, true)
+        }
+        Err(e) => {
+            eprintln!("[fetch-ort] NuGet URL unavailable ({e}); falling back to GitHub release {ORT_RUNTIME_URL} ...");
+            let b = download_bytes(ORT_RUNTIME_URL)?;
+            (b, false)
         }
     };
 

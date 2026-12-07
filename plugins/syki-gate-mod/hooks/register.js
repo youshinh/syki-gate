@@ -17,10 +17,10 @@ export const CATEGORY_COLORS = {
   PII: '#ec4899',
 };
 
-function safeEnvGet($, key) {
+async function safeEnvGet($, key) {
   try {
     if ($ && $.env && typeof $.env.get === 'function') {
-      const val = $.env.get(key);
+      const val = await Promise.resolve($.env.get(key));
       return typeof val === 'string' && val.trim() ? val.trim() : null;
     }
   } catch (_) {}
@@ -34,20 +34,20 @@ function safeEnvGet($, key) {
  * 3. `<LOCALAPPDATA>\syki-gate\session.token`
  * 4. `<TMPDIR|TEMP|/tmp>/syki-gate/session.token`
  */
-export function resolveTokenPath($, options) {
+export async function resolveTokenPath($, options) {
   if (options && typeof options.tokenPath === 'string' && options.tokenPath.trim()) {
     return options.tokenPath.trim();
   }
-  const override = safeEnvGet($, 'SYKI_GATE_TOKEN_PATH');
+  const override = await safeEnvGet($, 'SYKI_GATE_TOKEN_PATH');
   if (override) return override;
 
-  const localAppData = safeEnvGet($, 'LOCALAPPDATA');
+  const localAppData = await safeEnvGet($, 'LOCALAPPDATA');
   if (localAppData) {
     const trimmed = localAppData.replace(/[\\/]+$/, '');
     return `${trimmed}\\syki-gate\\session.token`;
   }
 
-  const tmp = safeEnvGet($, 'TMPDIR') || safeEnvGet($, 'TEMP') || '/tmp';
+  const tmp = (await safeEnvGet($, 'TMPDIR')) || (await safeEnvGet($, 'TEMP')) || '/tmp';
   const trimmedTmp = tmp.replace(/[\\/]+$/, '');
   return `${trimmedTmp}/syki-gate/session.token`;
 }
@@ -76,11 +76,27 @@ export function normalizeEvent(raw) {
     const categories = Array.isArray(raw.categories)
       ? raw.categories.filter((c) => typeof c === 'string').slice(0, 32)
       : [];
+    const category_counts =
+      raw.category_counts && typeof raw.category_counts === 'object' && !Array.isArray(raw.category_counts)
+        ? raw.category_counts
+        : null;
+    const tokens = Array.isArray(raw.tokens)
+      ? raw.tokens.filter((t) => typeof t === 'string').slice(0, 64)
+      : [];
+    const spans = Array.isArray(raw.spans)
+      ? raw.spans
+          .filter((s) => s && typeof s.start === 'number' && typeof s.len === 'number')
+          .slice(0, 64)
+      : [];
     return {
       ts: typeof raw.ts === 'number' ? raw.ts : 0,
       tool: typeof raw.tool === 'string' ? raw.tool : 'unknown',
       hit_count: typeof raw.hit_count === 'number' ? raw.hit_count : 0,
       categories,
+      category_counts,
+      tokens,
+      spans,
+      truncated: Boolean(raw.truncated),
       route_model: typeof raw.route_model === 'string' ? raw.route_model : null,
       blocked_reason: typeof raw.blocked_reason === 'string' ? raw.blocked_reason : null,
       local_only_locked: Boolean(raw.local_only_locked),
@@ -97,11 +113,29 @@ export function createGateState() {
     layer2Ready: false,
     localOnlyLocked: false,
     mode: null,
+    anthropicBaseUrl: null,
+    lastProxyAt: null,
+    baseUrl: DEFAULT_BASE_URL,
     paneOpen: false,
     lastEvent: null,
     history: [],
     cachedToken: null,
   };
+}
+
+export function isProxyRouteActive(state, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!state) return false;
+  const envUrl = (state.anthropicBaseUrl || '').trim().replace(/\/+$/, '');
+  const gateUrl = (state.baseUrl || DEFAULT_BASE_URL).trim().replace(/\/+$/, '');
+  if (envUrl) {
+    const normEnv = envUrl.replace('://localhost', '://127.0.0.1');
+    const normGate = gateUrl.replace('://localhost', '://127.0.0.1');
+    if (normEnv === normGate) return true;
+  }
+  if (typeof state.lastProxyAt === 'number' && state.lastProxyAt > 0) {
+    if (Math.abs(nowSec - state.lastProxyAt) <= 600) return true;
+  }
+  return false;
 }
 
 export function applyRecentEvents(state, rawEvents) {
@@ -177,6 +211,21 @@ export function buildAbovePromptModel(state) {
 
   const pills = last ? formatCategoryPills(last.categories) : [];
   const isBypass = state.mode === 'bypass_pii';
+  const routeActive = isProxyRouteActive(state);
+  if (!routeActive) {
+    return {
+      tone: 'warning',
+      color: '#f59e0b',
+      badge: 'syki::gate 経路外 (保護なし)',
+      mode: state.mode || null,
+      pills,
+      routeModel: last ? last.route_model : null,
+      localOnlyLocked: state.localOnlyLocked,
+      blockedReason: null,
+      hitCount: last ? last.hit_count : 0,
+      routeProtected: false,
+    };
+  }
   return {
     tone: isBypass || state.localOnlyLocked ? 'warning' : 'active',
     color: isBypass || state.localOnlyLocked ? '#f59e0b' : '#10b981',
@@ -187,6 +236,7 @@ export function buildAbovePromptModel(state) {
     localOnlyLocked: state.localOnlyLocked,
     blockedReason: null,
     hitCount: last ? last.hit_count : 0,
+    routeProtected: true,
   };
 }
 
@@ -274,6 +324,8 @@ export async function setSessionMode($, state, baseUrl, tokenPath, mode, session
 
 export async function pollOnce($, state, baseUrl, tokenPath) {
   try {
+    state.baseUrl = baseUrl || DEFAULT_BASE_URL;
+    state.anthropicBaseUrl = await safeEnvGet($, 'ANTHROPIC_BASE_URL');
     if (!$ || !$.http || typeof $.http.fetch !== 'function') return;
 
     const healthResp = await $.http.fetch(`${baseUrl}/health`);
@@ -284,6 +336,10 @@ export async function pollOnce($, state, baseUrl, tokenPath) {
     const healthJson = await healthResp.json().catch(() => null);
     state.connected = true;
     state.layer2Ready = Boolean(healthJson && healthJson.layer2_ready);
+    state.lastProxyAt =
+      healthJson && typeof healthJson.last_proxy_at === 'number'
+        ? healthJson.last_proxy_at
+        : null;
     if (!state.mode && healthJson && typeof healthJson.preset === 'string') {
       state.mode = healthJson.preset;
     }
@@ -349,8 +405,8 @@ export function register(on, options) {
     if (typeof on !== 'function') return { state };
 
     on('session.start', async ($, e, next) => {
-      const tokenPath = resolveTokenPath($, options);
       try {
+        const tokenPath = await resolveTokenPath($, options);
         if ($ && $.command && typeof $.command.register === 'function') {
           await $.command
             .register({
@@ -378,7 +434,7 @@ export function register(on, options) {
     on('command.run', { command: 'syki-gate' }, async ($, e) => {
       try {
         const targetMode = parseModeCommandArgs(e);
-        const tokenPath = resolveTokenPath($, options);
+        const tokenPath = await resolveTokenPath($, options);
         if (targetMode) {
           await setSessionMode($, state, baseUrl, tokenPath, targetMode, e && e.sessionId);
           await pollOnce($, state, baseUrl, tokenPath);
@@ -388,7 +444,7 @@ export function register(on, options) {
         state.paneOpen = !state.paneOpen;
         if (state.paneOpen && $ && $.ui && typeof $.ui.open === 'function') {
           await $.ui
-            .open({ requestId: PANE_REQUEST_ID, title: 'syki::gate' })
+            .open({ id: PANE_REQUEST_ID, requestId: PANE_REQUEST_ID, title: 'syki::gate' })
             .catch(() => {});
         }
         invalidateUi($);
@@ -429,12 +485,14 @@ export function register(on, options) {
         const { Box, Text } = $.ui.resolve(e);
         const rows = state.history.map((ev) => {
           const cats = ev.categories.length > 0 ? ev.categories.join(',') : '-';
+          const tokStr = ev.tokens && ev.tokens.length > 0 ? ` [${ev.tokens.slice(0, 5).join(',')}]` : '';
+          const trunc = ev.truncated ? ' [TRUNCATED]' : '';
           const route = ev.route_model ? ` -> ${ev.route_model}` : '';
           const block = ev.blocked_reason ? ` [BLOCKED: ${ev.blocked_reason}]` : '';
           const lock = ev.local_only_locked ? ' [Local-Only]' : '';
           return Text(
             { color: ev.blocked_reason ? '#ef4444' : '#e5e7eb' },
-            `${ev.ts} | ${ev.tool} | hits:${ev.hit_count} | ${cats}${route}${block}${lock}`,
+            `${ev.ts} | ${ev.tool} | hits:${ev.hit_count} | ${cats}${tokStr}${trunc}${route}${block}${lock}`,
           );
         });
         if (rows.length === 0) {

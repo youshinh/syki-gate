@@ -1,8 +1,9 @@
 use crate::config::{
-    Layer0Policy, MediaPolicy, OffloadTarget, SykiGateConfig, TruncationPolicy,
+    HiddenRowsPolicy, Layer0Policy, MediaPolicy, OffloadTarget, SykiGateConfig, ThinkingPolicy,
+    TruncationPolicy,
 };
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -11,13 +12,14 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use syki_filter_core::layer0_secret::detect_layer0_spans;
-use syki_filter_core::layer1_rules::{detect_layer1_spans, DictEntry};
+use syki_filter_core::layer1_rules::{detect_layer1_spans, CompiledPatternRules};
 use syki_filter_core::merge::merge_spans;
 use syki_filter_core::normalize::NormalizedText;
 use syki_filter_core::placeholder::PlaceholderFormat;
@@ -31,8 +33,8 @@ use syki_gate_engines::extractors::SafeAttachmentExtractor;
 use syki_gate_engines::worker::PiiWorkerHandle;
 use syki_gate_wire::anthropic::{
     apply_lightweight_routing, decode_request_body_with_limit, derive_session_id,
-    patch_outbound_request_with_policy, rehydrate_inbound_response, MaskMode, MediaHandling,
-    WireError,
+    patch_outbound_request_with_policies, rehydrate_inbound_response, MaskMode, MediaHandling,
+    ThinkingHandling, WireError,
 };
 use syki_gate_wire::anthropic_to_openai::{
     convert_anthropic_to_openai, convert_openai_to_anthropic_response,
@@ -55,6 +57,10 @@ pub struct AppState {
     pub events_tx: broadcast::Sender<String>,
     pub recent_events: Mutex<VecDeque<Value>>,
     pub http_client: reqwest::Client,
+    pub pattern_rules: CompiledPatternRules,
+    pub last_proxy_at: AtomicU64,
+    pub next_event_id: AtomicU64,
+    pub previews: Mutex<VecDeque<(u64, String, String)>>,
 }
 
 impl AppState {
@@ -64,7 +70,21 @@ impl AppState {
         session_token: String,
         worker: Option<PiiWorkerHandle>,
     ) -> Arc<Self> {
-        let dict_hash = compute_dict_hash(&config.custom_dictionary);
+        let custom_refs: Vec<(&str, &str, Vec<String>)> = config
+            .custom_patterns
+            .iter()
+            .map(|c| (c.pattern.as_str(), c.category.as_str(), c.columns.clone()))
+            .collect();
+        let pattern_rules = CompiledPatternRules::compile(
+            &custom_refs,
+            config.exclude_terms.clone(),
+            &config.exclude_patterns,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("syki-gate pattern compile warning: {e}");
+            CompiledPatternRules::default()
+        });
+        let dict_hash = compute_rules_hash(&config);
         let vaults = VaultStore::new(
             config.vault_max_sessions,
             Duration::from_secs(config.vault_idle_ttl_secs),
@@ -88,12 +108,22 @@ impl AppState {
             events_tx,
             recent_events: Mutex::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)),
             http_client,
+            pattern_rules,
+            last_proxy_at: AtomicU64::new(0),
+            next_event_id: AtomicU64::new(1),
+            previews: Mutex::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)),
         })
     }
 }
 
-fn compute_dict_hash(dict: &[DictEntry]) -> [u8; 32] {
-    let serialized = serde_json::to_vec(dict).unwrap_or_default();
+fn compute_rules_hash(config: &SykiGateConfig) -> [u8; 32] {
+    let payload = json!({
+        "dict": &config.custom_dictionary,
+        "exclude_terms": &config.exclude_terms,
+        "exclude_patterns": &config.exclude_patterns,
+        "custom_patterns": &config.custom_patterns,
+    });
+    let serialized = serde_json::to_vec(&payload).unwrap_or_default();
     *blake3::hash(&serialized).as_bytes()
 }
 
@@ -124,16 +154,21 @@ fn is_valid_loopback_host(host: &str, bound_port: u16) -> bool {
     let h = host.trim().to_ascii_lowercase();
     h == "127.0.0.1"
         || h == "localhost"
+        || h == "[::1]"
+        || h == "::1"
         || h == format!("127.0.0.1:{bound_port}")
         || h == format!("localhost:{bound_port}")
+        || h == format!("[::1]:{bound_port}")
 }
 
 fn is_valid_loopback_origin(origin: &str, bound_port: u16) -> bool {
     let o = origin.trim().to_ascii_lowercase();
     o == "http://127.0.0.1"
         || o == "http://localhost"
+        || o == "http://[::1]"
         || o == format!("http://127.0.0.1:{bound_port}")
         || o == format!("http://localhost:{bound_port}")
+        || o == format!("http://[::1]:{bound_port}")
 }
 
 async fn host_origin_guard(
@@ -173,6 +208,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/mcp", post(handle_mcp))
         .route("/v1/events", get(handle_events))
         .route("/v1/events/recent", get(handle_events_recent))
+        .route("/v1/events/{id}/preview", get(handle_event_preview))
         .route("/v1/mode", post(handle_set_mode))
         .route("/v1/messages", post(handle_anthropic_messages))
         .route("/v1/messages/count_tokens", post(handle_anthropic_count_tokens))
@@ -182,10 +218,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 }
 
 async fn handle_health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let last_proxy = state.last_proxy_at.load(Ordering::Relaxed);
     Json(json!({
         "status": "ok",
         "layer2_ready": state.worker.is_some(),
         "preset": state.config.preset,
+        "last_proxy_at": if last_proxy > 0 { json!(last_proxy) } else { Value::Null },
     }))
 }
 
@@ -212,9 +250,16 @@ async fn handle_events(
         .into_response()
 }
 
+#[derive(serde::Deserialize, Default)]
+struct EventsQuery {
+    source: Option<String>,
+    session: Option<String>,
+}
+
 async fn handle_events_recent(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(q): Query<EventsQuery>,
 ) -> Response {
     if !check_bearer(&headers, &state.session_token) {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
@@ -223,10 +268,54 @@ async fn handle_events_recent(
     let events: Vec<Value> = state
         .recent_events
         .lock()
-        .map(|q| q.iter().cloned().collect())
+        .map(|dq| {
+            dq.iter()
+                .filter(|ev| {
+                    if let Some(ref src) = q.source {
+                        if ev.get("source").and_then(|v| v.as_str()) != Some(src.as_str()) {
+                            return false;
+                        }
+                    }
+                    if let Some(ref sess) = q.session {
+                        if ev.get("session_id").and_then(|v| v.as_str()) != Some(sess.as_str()) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default();
 
     Json(json!({ "events": events })).into_response()
+}
+
+async fn handle_event_preview(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+) -> Response {
+    if !check_bearer(&headers, &state.session_token) {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+    if !state.config.enable_preview_api {
+        return (StatusCode::NOT_FOUND, "Preview API is disabled").into_response();
+    }
+    let found = state
+        .previews
+        .lock()
+        .ok()
+        .and_then(|dq| dq.iter().find(|(eid, _, _)| *eid == id).cloned());
+    match found {
+        Some((eid, orig, masked)) => Json(json!({
+            "id": eid,
+            "original": orig,
+            "masked": masked,
+        }))
+        .into_response(),
+        None => (StatusCode::NOT_FOUND, "Preview not found").into_response(),
+    }
 }
 
 fn emit_event(state: &AppState, tool: &str, hit_count: usize, categories: &[String]) {
@@ -247,7 +336,11 @@ fn emit_event_meta(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let mut obj = serde_json::Map::new();
+    let eid = state.next_event_id.fetch_add(1, Ordering::Relaxed);
+    let source = if tool.starts_with('/') { "proxy" } else { "mcp" };
+    obj.insert("id".to_string(), json!(eid));
     obj.insert("ts".to_string(), json!(ts));
+    obj.insert("source".to_string(), json!(source));
     obj.insert("tool".to_string(), json!(tool));
     obj.insert("hit_count".to_string(), json!(hit_count));
     obj.insert("categories".to_string(), json!(categories));
@@ -268,6 +361,63 @@ fn emit_event_meta(
         }
     }
     let _ = state.events_tx.send(event_val.to_string());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_event_detailed(
+    state: &AppState,
+    tool: &str,
+    hit_count: usize,
+    categories: &[String],
+    category_counts: &BTreeMap<String, usize>,
+    tokens: &[String],
+    span_positions: &[(usize, usize)],
+    truncated: bool,
+    route_model: Option<&str>,
+    blocked_reason: Option<&str>,
+    local_only_locked: bool,
+) -> u64 {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let spans_json: Vec<Value> = span_positions
+        .iter()
+        .map(|&(start, len)| json!({ "start": start, "len": len }))
+        .collect();
+    let mut obj = serde_json::Map::new();
+    let eid = state.next_event_id.fetch_add(1, Ordering::Relaxed);
+    let source = if tool.starts_with('/') { "proxy" } else { "mcp" };
+    obj.insert("id".to_string(), json!(eid));
+    obj.insert("ts".to_string(), json!(ts));
+    obj.insert("source".to_string(), json!(source));
+    obj.insert("tool".to_string(), json!(tool));
+    obj.insert("hit_count".to_string(), json!(hit_count));
+    obj.insert("categories".to_string(), json!(categories));
+    obj.insert("category_counts".to_string(), json!(category_counts));
+    obj.insert("tokens".to_string(), json!(tokens));
+    obj.insert("spans".to_string(), json!(spans_json));
+    if truncated {
+        obj.insert("truncated".to_string(), json!(true));
+    }
+    if let Some(rm) = route_model {
+        obj.insert("route_model".to_string(), json!(rm));
+    }
+    if let Some(br) = blocked_reason {
+        obj.insert("blocked_reason".to_string(), json!(br));
+    }
+    if local_only_locked {
+        obj.insert("local_only_locked".to_string(), json!(true));
+    }
+    let event_val = Value::Object(obj);
+    if let Ok(mut q) = state.recent_events.lock() {
+        q.push_front(event_val.clone());
+        while q.len() > MAX_RECENT_EVENTS {
+            q.pop_back();
+        }
+    }
+    let _ = state.events_tx.send(event_val.to_string());
+    eid
 }
 
 fn preset_as_str(preset: FilterPreset) -> &'static str {
@@ -337,6 +487,13 @@ async fn handle_set_mode(
     {
         (None, preset_as_str(state.config.preset))
     } else if let Some(sm) = SessionMode::from_str_opt(mode_raw) {
+        if sm == SessionMode::BypassPii && !state.config.allow_bypass_pii {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "bypass_pii mode is disabled (allow_bypass_pii = false)" })),
+            )
+                .into_response();
+        }
         (Some(sm), sm.as_str())
     } else {
         return (
@@ -376,7 +533,11 @@ fn emit_mode_event(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let mut obj = serde_json::Map::new();
+    let eid = state.next_event_id.fetch_add(1, Ordering::Relaxed);
+    let source = if tool.starts_with('/') { "proxy" } else { "mcp" };
+    obj.insert("id".to_string(), json!(eid));
     obj.insert("ts".to_string(), json!(ts));
+    obj.insert("source".to_string(), json!(source));
     obj.insert("tool".to_string(), json!(tool));
     obj.insert("hit_count".to_string(), json!(0));
     obj.insert("categories".to_string(), json!([]));
@@ -447,6 +608,7 @@ async fn detect_all_spans_with_meta(
         &state.config.custom_dictionary,
         enabled,
     ));
+    all_spans.extend(state.pattern_rules.detect_custom(&norm.text));
 
     let mut truncated = false;
     if state.config.enable_layer2 && enabled.needs_layer2() {
@@ -455,22 +617,63 @@ async fn detect_all_spans_with_meta(
             .as_ref()
             .ok_or_else(|| "Layer 2 ONNX engine unavailable (Fail-Closed)".to_string())?;
         let max_chars = (state.config.max_ner_chars > 0).then_some(state.config.max_ner_chars);
-        let l2_res = worker
-            .extract_spans_with_limit(norm.text.clone(), max_chars)
-            .await
-            .map_err(|e| format!("Layer 2 inference failed: {e}"))?;
-        truncated = l2_res.truncated;
+        let (eval_slice, is_trunc) = match max_chars {
+            Some(limit) if limit > 0 => {
+                if let Some((byte_idx, _)) = norm.text.char_indices().nth(limit) {
+                    (&norm.text[..byte_idx], true)
+                } else {
+                    (norm.text.as_str(), false)
+                }
+            }
+            _ => (norm.text.as_str(), false),
+        };
+        truncated = is_trunc;
         if truncated && state.config.on_truncated == TruncationPolicy::Block {
             return Err("PayloadTooLarge: NER input truncated (on_truncated=block)".to_string());
         }
-        for sp in l2_res.spans {
+
+        // R17: For large texts (>16 KB), split on newline boundaries (~8 KB chunks) so multiple
+        // ORT workers can run in parallel and repeated chunks hit SpanCache.
+        let l2_spans = if eval_slice.len() > 16_384 {
+            let chunks = split_newline_chunks(eval_slice, 8_192);
+            let mut futs = Vec::with_capacity(chunks.len());
+            for (c_off, c_str) in chunks {
+                let w = worker.clone();
+                let chunk_owned = c_str.to_string();
+                futs.push(async move {
+                    let res = w.extract_spans_with_limit(chunk_owned, None).await?;
+                    Ok::<_, syki_gate_core::GateError>((c_off, res.spans))
+                });
+            }
+            let results = futures_util::future::try_join_all(futs)
+                .await
+                .map_err(|e| format!("Layer 2 inference failed: {e}"))?;
+            let mut combined = Vec::new();
+            for (c_off, spans) in results {
+                for mut sp in spans {
+                    sp.start += c_off;
+                    sp.end += c_off;
+                    combined.push(sp);
+                }
+            }
+            combined
+        } else {
+            let l2_res = worker
+                .extract_spans_with_limit(eval_slice.to_string(), None)
+                .await
+                .map_err(|e| format!("Layer 2 inference failed: {e}"))?;
+            l2_res.spans
+        };
+
+        for sp in l2_spans {
             if enabled.is_category_enabled(sp.category) {
                 all_spans.push(sp);
             }
         }
     }
 
-    let mapped = norm.map_spans(all_spans);
+    let filtered_spans = state.pattern_rules.filter_excluded(&norm.text, all_spans);
+    let mapped = norm.map_spans(filtered_spans);
     let merged = merge_spans(text, mapped).map_err(|e| format!("Span merge error: {e}"))?;
 
     if !truncated {
@@ -479,6 +682,30 @@ async fn detect_all_spans_with_meta(
         }
     }
     Ok((merged, truncated))
+}
+
+fn split_newline_chunks(text: &str, target_bytes: usize) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < text.len() {
+        let mut end = (start + target_bytes).min(text.len());
+        while end < text.len() && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end < text.len() {
+            if let Some(nl) = text[start..end].rfind('\n') {
+                if nl > target_bytes / 4 {
+                    end = start + nl + 1;
+                }
+            }
+        }
+        if end <= start {
+            end = text.len();
+        }
+        out.push((start, &text[start..end]));
+        start = end;
+    }
+    out
 }
 
 async fn handle_mcp(
@@ -498,10 +725,38 @@ async fn handle_mcp(
         .unwrap_or("default")
         .to_string();
 
+    if let Value::Array(items) = req {
+        if items.is_empty() {
+            return Json(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "Invalid Request: empty batch" }
+            }))
+            .into_response();
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            if let Some(resp_obj) = handle_single_mcp(&state, &session_id, &item).await {
+                out.push(resp_obj);
+            }
+        }
+        if out.is_empty() {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        return Json(Value::Array(out)).into_response();
+    }
+
+    match handle_single_mcp(&state, &session_id, &req).await {
+        Some(resp_obj) => Json(resp_obj).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+async fn handle_single_mcp(state: &AppState, session_id: &str, req: &Value) -> Option<Value> {
     let id = req.get("id").cloned();
-    // Notification (no `id` or `id: null`): return 202 Accepted with empty body
+    // Notification (no `id` or `id: null`): return None -> 202 Accepted
     if id.is_none() || id == Some(Value::Null) {
-        return StatusCode::ACCEPTED.into_response();
+        return None;
     }
     let req_id = id.unwrap();
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
@@ -517,25 +772,23 @@ async fn handle_mcp(
             let params = req.get("params").cloned().unwrap_or(Value::Null);
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            dispatch_tool(&state, &session_id, name, args).await
+            dispatch_tool(state, session_id, name, args).await
         }
         _ => Err((-32601, format!("Method not found: {method}"))),
     };
 
-    match result_json {
-        Ok(res) => Json(json!({
+    Some(match result_json {
+        Ok(res) => json!({
             "jsonrpc": "2.0",
             "id": req_id,
             "result": res
-        }))
-        .into_response(),
-        Err((code, message)) => Json(json!({
+        }),
+        Err((code, message)) => json!({
             "jsonrpc": "2.0",
             "id": req_id,
             "error": { "code": code, "message": message }
-        }))
-        .into_response(),
-    }
+        }),
+    })
 }
 
 fn tools_list_payload() -> Value {
@@ -616,10 +869,11 @@ async fn dispatch_tool(
 ) -> Result<Value, (i32, String)> {
     match name {
         "gate_mask" => {
-            let text = args
-                .get("text")
-                .and_then(|v| v.as_str())
-                .ok_or((-32602, "Missing 'text' argument".to_string()))?;
+            let text = match args.get("text") {
+                Some(Value::String(s)) => s.as_str(),
+                Some(_) => return Err((-32602, "text must be a string".to_string())),
+                None => return Err((-32602, "Missing 'text' argument".to_string())),
+            };
             let session_mode = state.vaults.lock().await.session_mode(session_id);
             let (enabled, _) =
                 resolve_effective_mode(args.get("preset"), session_mode, state.config.preset);
@@ -649,13 +903,27 @@ async fn dispatch_tool(
             }))
         }
         "gate_unmask" => {
-            let text = args
-                .get("text")
-                .and_then(|v| v.as_str())
-                .ok_or((-32602, "Missing 'text' argument".to_string()))?;
+            let text = match args.get("text") {
+                Some(Value::String(s)) => s.as_str(),
+                Some(_) => return Err((-32602, "text must be a string".to_string())),
+                None => return Err((-32602, "Missing 'text' argument".to_string())),
+            };
             let strict = args.get("strict").and_then(|v| v.as_bool()).unwrap_or(false);
             let unmask_res = {
                 let mut vs = state.vaults.lock().await;
+                vs.evict_expired();
+                if vs.is_session_expired_or_evicted(session_id) {
+                    emit_event_meta(
+                        state,
+                        "gate_unmask",
+                        0,
+                        &[],
+                        None,
+                        Some("session_expired"),
+                        false,
+                    );
+                    return Err((-32004, "session expired".to_string()));
+                }
                 vs.get_or_create_mut(session_id).unmask(text, strict)
             };
             emit_event(state, "gate_unmask", unmask_res.restored_count, &[]);
@@ -663,16 +931,18 @@ async fn dispatch_tool(
                 "restored_text": unmask_res.restored_text,
                 "restored_count": unmask_res.restored_count,
                 "missing_tokens": unmask_res.missing_tokens,
+                "unused_tokens": unmask_res.unused_tokens,
             });
             Ok(json!({
                 "content": [{ "type": "text", "text": out.to_string() }]
             }))
         }
         "gate_scan" => {
-            let text = args
-                .get("text")
-                .and_then(|v| v.as_str())
-                .ok_or((-32602, "Missing 'text' argument".to_string()))?;
+            let text = match args.get("text") {
+                Some(Value::String(s)) => s.as_str(),
+                Some(_) => return Err((-32602, "text must be a string".to_string())),
+                None => return Err((-32602, "Missing 'text' argument".to_string())),
+            };
             let session_mode = state.vaults.lock().await.session_mode(session_id);
             let (enabled, _) =
                 resolve_effective_mode(args.get("preset"), session_mode, state.config.preset);
@@ -730,6 +1000,8 @@ async fn dispatch_tool(
                 max_text_bytes: state.config.max_text_bytes,
                 max_xlsx_bytes: state.config.max_xlsx_bytes,
                 allow_hidden_sheets: false,
+                allow_hidden_rows: state.config.xlsx_hidden_rows == HiddenRowsPolicy::Include,
+                reject_hardlinks: state.config.reject_hardlinks.unwrap_or(true),
             };
 
             let extractor = SafeAttachmentExtractor;
@@ -789,6 +1061,12 @@ async fn dispatch_tool(
             {
                 (None, preset_as_str(state.config.preset))
             } else if let Some(sm) = SessionMode::from_str_opt(mode_raw) {
+                if sm == SessionMode::BypassPii && !state.config.allow_bypass_pii {
+                    return Err((
+                        -32602,
+                        "bypass_pii mode is disabled (allow_bypass_pii = false)".to_string(),
+                    ));
+                }
                 (Some(sm), sm.as_str())
             } else {
                 return Err((
@@ -852,6 +1130,22 @@ async fn proxy_anthropic(
     raw_body: Bytes,
     mode: MaskMode,
 ) -> Response {
+    if state.config.require_proxy_auth {
+        let bearer_ok = check_bearer(&headers, &state.session_token);
+        let x_api_ok = headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .map(|k| constant_time_eq(k.trim(), &state.session_token))
+            .unwrap_or(false);
+        if !bearer_ok && !x_api_ok {
+            return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+        }
+    }
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    state.last_proxy_at.store(now_secs, Ordering::Relaxed);
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
     let ce = headers
         .get(header::CONTENT_ENCODING)
@@ -957,6 +1251,14 @@ async fn proxy_anthropic(
         MediaPolicy::Pass => MediaHandling::Pass,
         MediaPolicy::PassWithWarning => MediaHandling::PassWithWarning,
     };
+    let thinking_handling = match state.config.thinking_policy {
+        ThinkingPolicy::Keep => ThinkingHandling::Keep,
+        ThinkingPolicy::Mask => ThinkingHandling::Mask,
+    };
+    let preview_orig = state
+        .config
+        .enable_preview_api
+        .then(|| serde_json::to_string(&json_body).unwrap_or_default());
     let truncated_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     // Phase 1 (unlocked): precompute Layer 0/1/2 spans without holding `vaults` mutex
@@ -967,11 +1269,12 @@ async fn proxy_anthropic(
         let state_ref = Arc::clone(&state);
         let pre_ref = Arc::clone(&precomputed);
         let trunc_ref = Arc::clone(&truncated_flag);
-        let pre_res = patch_outbound_request_with_policy(
+        let pre_res = patch_outbound_request_with_policies(
             &mut scan_clone,
             &mut scratch_vault,
             mode,
             media_handling,
+            thinking_handling,
             |txt| {
                 let st = Arc::clone(&state_ref);
                 let pre = Arc::clone(&pre_ref);
@@ -1015,10 +1318,17 @@ async fn proxy_anthropic(
         let pre_map = precomputed.lock().await;
         let mut vaults = state.vaults.lock().await;
         let vault = vaults.get_or_create_mut(&session_id);
-        patch_outbound_request_with_policy(&mut json_body, vault, mode, media_handling, |txt| {
-            let spans = pre_map.get(&txt).cloned().unwrap_or_default();
-            std::future::ready(Ok(spans))
-        })
+        patch_outbound_request_with_policies(
+            &mut json_body,
+            vault,
+            mode,
+            media_handling,
+            thinking_handling,
+            |txt| {
+                let spans = pre_map.get(&txt).cloned().unwrap_or_default();
+                std::future::ready(Ok(spans))
+            },
+        )
         .await
     };
 
@@ -1076,15 +1386,28 @@ async fn proxy_anthropic(
         }
     }
 
-    emit_event_meta(
+    let eid = emit_event_detailed(
         &state,
         path,
         stats.hit_count,
         &cat_vec,
+        &stats.category_counts,
+        &stats.tokens,
+        &stats.span_positions,
+        is_truncated,
         route_model.as_deref(),
         None,
         false,
     );
+    if let Some(orig_preview) = preview_orig {
+        let masked_preview = serde_json::to_string(&json_body).unwrap_or_default();
+        if let Ok(mut pv) = state.previews.lock() {
+            pv.push_front((eid, orig_preview, masked_preview));
+            while pv.len() > MAX_RECENT_EVENTS {
+                pv.pop_back();
+            }
+        }
+    }
 
     let outbound_bytes = match serde_json::to_vec(&json_body) {
         Ok(b) => b,
@@ -1118,6 +1441,12 @@ async fn proxy_anthropic(
                 | "connection"
                 | "transfer-encoding"
         ) || (!state.config.forward_authorization && lower == "authorization")
+            || (state.config.require_proxy_auth
+                && lower == "x-api-key"
+                && value
+                    .to_str()
+                    .map(|v| constant_time_eq(v.trim(), &state.session_token))
+                    .unwrap_or(false))
         {
             continue;
         }
@@ -1174,6 +1503,16 @@ async fn proxy_anthropic(
 
     if !status.is_success() {
         let err_bytes = upstream_resp.bytes().await.unwrap_or_default();
+        if let Ok(mut err_json) = serde_json::from_slice::<Value>(&err_bytes) {
+            {
+                let mut vaults = state.vaults.lock().await;
+                let vault = vaults.get_or_create_mut(&session_id);
+                rehydrate_inbound_response(&mut err_json, vault);
+            }
+            if let Ok(rehydrated) = serde_json::to_vec(&err_json) {
+                return (status, passthrough_headers, rehydrated).into_response();
+            }
+        }
         return (status, passthrough_headers, err_bytes).into_response();
     }
 
@@ -1182,6 +1521,7 @@ async fn proxy_anthropic(
         let state_bg = Arc::clone(&state);
         let sess_bg = session_id.clone();
         let mut byte_stream = upstream_resp.bytes_stream();
+        let emit_rehydrate_ev = state.config.enable_rehydrate_events;
 
         tokio::spawn(async move {
             let mut rehydrator = SseRehydrator::new();
@@ -1209,6 +1549,10 @@ async fn proxy_anthropic(
                 if tx.send(Ok(Bytes::from(f))).await.is_err() {
                     break;
                 }
+            }
+            if emit_rehydrate_ev {
+                let marker = "event: syki_rehydrated\ndata: {\"status\":\"done\"}\n\n";
+                let _ = tx.send(Ok(Bytes::from(marker))).await;
             }
         });
 

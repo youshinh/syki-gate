@@ -162,6 +162,83 @@ impl PiiEngine {
             _ => (text, false),
         };
 
+        let mut out = self.run_ner_raw(eval_text)?;
+
+        // B17: Enumeration fallback — lines with >=4 list separators (、 / , / ，)
+        // often drop later foreign/katakana/English names in sequence tagging.
+        let mut line_off = 0usize;
+        for raw_line in eval_text.split_inclusive('\n') {
+            let line = raw_line.trim_end_matches(['\r', '\n']);
+            let sep_count = line.matches(['、', ',', '，']).count();
+            if sep_count >= 4 && line.chars().count() <= 2000 {
+                let mut seg_start = 0usize;
+                let mut segments: Vec<(usize, &str)> = Vec::new();
+                for (idx, ch) in line.char_indices() {
+                    if ch == '、' || ch == ',' || ch == '，' {
+                        segments.push((seg_start, &line[seg_start..idx]));
+                        seg_start = idx + ch.len_utf8();
+                    }
+                }
+                if seg_start <= line.len() {
+                    segments.push((seg_start, &line[seg_start..]));
+                }
+                for (rel_s, raw_seg) in segments {
+                    // Strip common prefix like "出席者: " on the first element
+                    let (prefix_skip, body_seg) = if rel_s == 0 {
+                        if let Some(colon) = raw_seg.find([':', '：']) {
+                            let after = colon + raw_seg[colon..].chars().next().unwrap().len_utf8();
+                            (after, &raw_seg[after..])
+                        } else {
+                            (0, raw_seg)
+                        }
+                    } else {
+                        (0, raw_seg)
+                    };
+                    let ltrim = body_seg.trim_start();
+                    let lead = body_seg.len() - ltrim.len();
+                    let rtrim = ltrim.trim_end_matches(|c: char| {
+                        c.is_whitespace() || c == '。' || c == '.' || c == '；' || c == ';'
+                    });
+                    if rtrim.chars().count() < 2 || rtrim.chars().count() > 40 {
+                        continue;
+                    }
+                    let abs_s = line_off + rel_s + prefix_skip + lead;
+                    let abs_e = abs_s + rtrim.len();
+                    if out.iter().any(|sp| abs_s < sp.end && sp.start < abs_e) {
+                        continue;
+                    }
+                    const CTX: &str = "出席者: ";
+                    let probe = format!("{CTX}{rtrim}");
+                    if let Ok(sub_spans) = self.run_ner_raw(&probe) {
+                        for mut sp in sub_spans {
+                            if sp.start >= CTX.len()
+                                && sp.end <= CTX.len() + rtrim.len()
+                                && matches!(sp.category, Category::Person | Category::Org)
+                            {
+                                sp.start = abs_s + (sp.start - CTX.len());
+                                sp.end = abs_s + (sp.end - CTX.len());
+                                if eval_text.is_char_boundary(sp.start)
+                                    && eval_text.is_char_boundary(sp.end)
+                                    && !out.iter().any(|e| sp.start < e.end && e.start < sp.end)
+                                {
+                                    out.push(sp);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            line_off += raw_line.len();
+        }
+        out.sort_by_key(|s| (s.start, s.end));
+
+        Ok(Layer2ExtractResult {
+            spans: out,
+            truncated,
+        })
+    }
+
+    fn run_ner_raw(&mut self, eval_text: &str) -> Result<Vec<DetectedSpan>, FilterError> {
         let enc = self
             .tokenizer
             .encode(eval_text, true)
@@ -324,10 +401,14 @@ impl PiiEngine {
 
         let mut out = Vec::with_capacity(raw_spans.len());
         for sp in raw_spans {
-            let (ts, te) =
+            let (mut ts, mut te) =
                 trim_span_edges_and_honorifics(eval_text, sp.b_start, sp.b_end, &sp.label);
             if te <= ts {
                 continue;
+            }
+            // B2: Extend ID spans to contiguous ASCII alphanumeric/hyphen token boundaries
+            if sp.label == "ID" {
+                (ts, te) = extend_id_token_boundaries(eval_text, ts, te);
             }
             if !eval_text.is_char_boundary(ts) {
                 return Err(FilterError::InvalidUtf8Boundary {
@@ -353,11 +434,64 @@ impl PiiEngine {
             });
         }
 
-        Ok(Layer2ExtractResult {
-            spans: out,
-            truncated,
-        })
+        Ok(coalesce_adjacent_same_category(eval_text, out))
     }
+}
+
+fn is_id_cont_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn extend_id_token_boundaries(text: &str, mut s: usize, mut e: usize) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    if bytes[s..e].iter().any(|b| !b.is_ascii()) {
+        return (s, e);
+    }
+    while s > 0 && is_id_cont_byte(bytes[s - 1]) {
+        s -= 1;
+    }
+    while e < bytes.len() && is_id_cont_byte(bytes[e]) {
+        e += 1;
+    }
+    // Trim leading/trailing '-' or '_'
+    while s < e && (bytes[s] == b'-' || bytes[s] == b'_') {
+        s += 1;
+    }
+    while e > s && (bytes[e - 1] == b'-' || bytes[e - 1] == b'_') {
+        e -= 1;
+    }
+    (s, e)
+}
+
+fn coalesce_adjacent_same_category(text: &str, mut spans: Vec<DetectedSpan>) -> Vec<DetectedSpan> {
+    if spans.len() <= 1 {
+        return spans;
+    }
+    spans.sort_by_key(|s| (s.start, s.end));
+    let mut out: Vec<DetectedSpan> = Vec::with_capacity(spans.len());
+    for sp in spans {
+        if let Some(last) = out.last_mut() {
+            if last.category == sp.category && sp.start <= last.end {
+                last.end = last.end.max(sp.end);
+                last.score = last.score.min(sp.score);
+                continue;
+            }
+            if last.category == Category::Id
+                && sp.category == Category::Id
+                && sp.start > last.end
+                && sp.start - last.end <= 2
+                && text[last.end..sp.start]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                last.end = sp.end;
+                last.score = last.score.min(sp.score);
+                continue;
+            }
+        }
+        out.push(sp);
+    }
+    out
 }
 
 fn init_ort_env(ort_lib_path: Option<&Path>) -> Result<Environment, FilterError> {

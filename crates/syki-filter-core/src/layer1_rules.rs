@@ -112,10 +112,24 @@ fn re_address() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         let p = format!(
-            r"(?:〒\s*[0-9０-９]{{3}}[-ー－−][0-9０-９]{{4}}(?:[ \t\u3000]+[^\s\r\n、。,.()（）「」『』]{{2,40}})?|[0-9０-９]{{3}}[-ー－−][0-9０-９]{{4}}[ \t\u3000]+(?:{PREFECTURES})[^\s\r\n、。,.()（）「」『』]{{2,40}}|(?:{PREFECTURES})[^\s\r\n、。,.()（）「」『』]{{2,30}}[市区町村郡][^\s\r\n、。,.()（）「」『』]*[0-9０-９]+(?:[-ー－−][0-9０-９]+)*(?:[^\s\r\n、。,.()（）「」『』]{{0,20}})?)"
+            r"(?:〒\s*[0-9０-９]{{3}}[-ー－−][0-9０-９]{{4}}(?:[ \t\u3000]+(?:{PREFECTURES})[^\s\r\n、。,.()（）「」『』]{{2,40}})?|[0-9０-９]{{3}}[-ー－−][0-9０-９]{{4}}[ \t\u3000]+(?:{PREFECTURES})[^\s\r\n、。,.()（）「」『』]{{2,40}}|(?:{PREFECTURES})[^\s\r\n、。,.()（）「」『』]{{1,20}}[市区町村郡][^\s\r\n、。,.()（）「」『』]*?[0-9０-９]+(?:[-ー－−][0-9０-９]+)*(?:丁目|番地?|号)?(?:[ \t\u3000]*[^\s\r\n、。,.()（）「」『』]{{1,18}}(?:ビル|マンション|ハイツ|コーポ|タワー|プラザ|アパート|棟|[0-9０-９]+階|[0-9０-９]+F|[0-9０-９]+号室))?)"
         );
         Regex::new(&p).unwrap()
     })
+}
+
+fn trim_address_tail(s: &str) -> usize {
+    let particles = ["から", "まで", "より", "にて", "の", "で", "に", "へ", "を", "が", "は", "と"];
+    let mut end = s.len();
+    for p in particles {
+        if let Some(pos) = s.find(p) {
+            // Only trim if particle appears after some street digits
+            if s[..pos].chars().any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c)) {
+                end = end.min(pos);
+            }
+        }
+    }
+    end
 }
 
 fn re_phone() -> &'static Regex {
@@ -132,7 +146,27 @@ fn re_fin() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?:[¥￥]\s*[0-9０-９,，]+(?:\.[0-9０-９]+)?(?:万|億|兆)?円?|[0-9０-９,，]+(?:\.[0-9０-９]+)?(?:万|億|兆)?円|(?:USD|EUR|JPY)\s*[0-9,]+(?:\.[0-9]+)?(?:\s*(?:万|億|M|K))?|\$[0-9,]+(?:\.[0-9]+)?(?:\s*(?:M|K))?)",
+            r"(?:[¥￥]\s*[0-9０-９,，]+(?:\.[0-9０-９]+)?(?:万|億|兆)?円?|(?:[0-9０-９,，一二三四五六七八九〇零十百千]+(?:万|億|兆))+[0-9０-９,，一二三四五六七八九〇零十百千]*(?:円|ドル)|[0-9０-９,，]+(?:\.[0-9０-９]+)?(?:(?:万|億|兆)?円|(?:万|億|兆)?ドル)|[一二三四五六七八九〇零十百千万億兆]+円|[@＠]\s*[0-9０-９,，]+(?:\.[0-9０-９]+)?|(?:USD|EUR|JPY)\s*[0-9,]+(?:\.[0-9]+)?(?:\s*(?:万|億|M|K))?|\$\s*[0-9,]+(?:\.[0-9]+)?(?:\s*(?:万|億|M|K))?)",
+        )
+        .unwrap()
+    })
+}
+
+fn re_fin_labeled() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:単価|金額|原価|見積額|小計|合計|税込|税抜|price|unit_price|amount|cost|fee|total)(?:["'])?(?:\s*[:=：]\s*|\s*)([0-9０-９,，]+(?:\.[0-9０-９]+)?)"#,
+        )
+        .unwrap()
+    })
+}
+
+fn re_org_abbrev() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?:[(（](?:株|有|合|資|特有)[)）]|[カユ][)）]|[㈱㈲])\s*[^\s\r\n、。,.()（）「」『』]{2,30}|[^\s\r\n、。,.()（）「」『』]{2,30}(?:[(（](?:株|有|合|資)[)）]|[㈱㈲])",
         )
         .unwrap()
     })
@@ -261,61 +295,27 @@ pub fn detect_layer1_spans(
         }
     }
 
-    // 4. Address
-    if enabled.is_category_enabled(Category::Address) {
-        for m in re_address().find_iter(text) {
+    // 3b. Org abbreviations (e.g. (株)ツバメ住建, カ）ヤマブキケンソウ)
+    if enabled.is_category_enabled(Category::Org) {
+        for m in re_org_abbrev().find_iter(text) {
             let s = m.start();
             let e = m.end();
-            // If match starts with 3-digit postal code without 〒, verify no preceding digit
-            let first = m.as_str().chars().next().unwrap_or('\0');
-            if is_digit_or_fullwidth(first)
-                && prev_char(text, s).map(is_digit_or_fullwidth).unwrap_or(false)
-            {
+            if in_ranges(&path_ranges, s, e) || overlaps_any(&spans, s, e) {
                 continue;
             }
-            if !overlaps_any(&spans, s, e) {
-                spans.push(DetectedSpan {
-                    start: s,
-                    end: e,
-                    category: Category::Address,
-                    layer: Layer::Layer1,
-                    irreversible: false,
-                    priority: 1,
-                    score: 1.0,
-                });
-            }
+            spans.push(DetectedSpan {
+                start: s,
+                end: e,
+                category: Category::Org,
+                layer: Layer::Layer1,
+                irreversible: false,
+                priority: 2,
+                score: 1.0,
+            });
         }
     }
 
-    // 5. Phone
-    if enabled.is_category_enabled(Category::Phone) {
-        for m in re_phone().find_iter(text) {
-            let s = m.start();
-            let e = m.end();
-            if in_ranges(&path_ranges, s, e) {
-                continue;
-            }
-            let p_ok = prev_char(text, s)
-                .map(|c| !is_digit_or_fullwidth(c) && !c.is_ascii_alphabetic())
-                .unwrap_or(true);
-            let n_ok = next_char(text, e)
-                .map(|c| !is_digit_or_fullwidth(c) && !is_hyphen_like(c) && !c.is_ascii_alphabetic())
-                .unwrap_or(true);
-            if p_ok && n_ok && !overlaps_any(&spans, s, e) {
-                spans.push(DetectedSpan {
-                    start: s,
-                    end: e,
-                    category: Category::Phone,
-                    layer: Layer::Layer1,
-                    irreversible: false,
-                    priority: 1,
-                    score: 1.0,
-                });
-            }
-        }
-    }
-
-    // 6. Fin
+    // 4. Fin (run BEFORE Address so e.g. 128,000円 is never misclassified as Address)
     if enabled.is_category_enabled(Category::Fin) {
         for m in re_fin().find_iter(text) {
             let s = m.start();
@@ -339,7 +339,7 @@ pub fn detect_layer1_spans(
             {
                 continue;
             }
-            if txt.ends_with('円')
+            if (txt.ends_with('円') || txt.ends_with("ドル"))
                 && next_char(text, e)
                     .map(|c| c.is_ascii_alphanumeric())
                     .unwrap_or(false)
@@ -351,6 +351,82 @@ pub fn detect_layer1_spans(
                     start: s,
                     end: e,
                     category: Category::Fin,
+                    layer: Layer::Layer1,
+                    irreversible: false,
+                    priority: 1,
+                    score: 1.0,
+                });
+            }
+        }
+        for caps in re_fin_labeled().captures_iter(text) {
+            if let Some(m) = caps.get(1) {
+                let s = m.start();
+                let e = m.end();
+                if !in_ranges(&path_ranges, s, e) && !overlaps_any(&spans, s, e) {
+                    spans.push(DetectedSpan {
+                        start: s,
+                        end: e,
+                        category: Category::Fin,
+                        layer: Layer::Layer1,
+                        irreversible: false,
+                        priority: 1,
+                        score: 1.0,
+                    });
+                }
+            }
+        }
+        detect_table_financial_spans(text, &path_ranges, &mut spans);
+    }
+
+    // 5. Address
+    if enabled.is_category_enabled(Category::Address) {
+        for m in re_address().find_iter(text) {
+            let s = m.start();
+            let rel_end = trim_address_tail(m.as_str());
+            let e = s + rel_end;
+            if e <= s {
+                continue;
+            }
+            // If match starts with 3-digit postal code without 〒, verify no preceding digit
+            let first = m.as_str().chars().next().unwrap_or('\0');
+            if is_digit_or_fullwidth(first)
+                && prev_char(text, s).map(is_digit_or_fullwidth).unwrap_or(false)
+            {
+                continue;
+            }
+            if !overlaps_any(&spans, s, e) {
+                spans.push(DetectedSpan {
+                    start: s,
+                    end: e,
+                    category: Category::Address,
+                    layer: Layer::Layer1,
+                    irreversible: false,
+                    priority: 1,
+                    score: 1.0,
+                });
+            }
+        }
+    }
+
+    // 6. Phone
+    if enabled.is_category_enabled(Category::Phone) {
+        for m in re_phone().find_iter(text) {
+            let s = m.start();
+            let e = m.end();
+            if in_ranges(&path_ranges, s, e) {
+                continue;
+            }
+            let p_ok = prev_char(text, s)
+                .map(|c| !is_digit_or_fullwidth(c) && !c.is_ascii_alphabetic())
+                .unwrap_or(true);
+            let n_ok = next_char(text, e)
+                .map(|c| !is_digit_or_fullwidth(c) && !is_hyphen_like(c) && !c.is_ascii_alphabetic())
+                .unwrap_or(true);
+            if p_ok && n_ok && !overlaps_any(&spans, s, e) {
+                spans.push(DetectedSpan {
+                    start: s,
+                    end: e,
+                    category: Category::Phone,
                     layer: Layer::Layer1,
                     irreversible: false,
                     priority: 1,
@@ -494,4 +570,418 @@ pub fn detect_layer1_spans(
     }
 
     spans
+}
+
+fn is_fin_header_name(col: &str) -> bool {
+    let cleaned = col
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+        .to_ascii_lowercase();
+    const FIN_HEADERS: [&str; 21] = [
+        "単価", "金額", "原価", "価格", "見積", "小計", "合計", "報酬", "給与", "年俸", "月給",
+        "日当", "price", "unit_price", "amount", "cost", "fee", "total", "subtotal", "salary",
+        "wage",
+    ];
+    FIN_HEADERS.iter().any(|h| cleaned == *h || cleaned.contains(h))
+}
+
+fn is_numeric_cell(cell: &str) -> bool {
+    let t = cell.trim();
+    !t.is_empty()
+        && t.chars()
+            .all(|c| c.is_ascii_digit() || ('０'..='９').contains(&c) || c == ',' || c == '.' || c == '，')
+        && t.chars().any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c))
+}
+
+fn detect_table_financial_spans(
+    text: &str,
+    path_ranges: &[(usize, usize)],
+    spans: &mut Vec<DetectedSpan>,
+) {
+    // 1. Line-based CSV / TSV / Markdown tables
+    let mut lines: Vec<(usize, &str)> = Vec::new();
+    let mut offset = 0usize;
+    for raw_line in text.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        lines.push((offset, line));
+        offset += raw_line.len();
+    }
+    if offset < text.len() {
+        lines.push((offset, &text[offset..]));
+    }
+
+    // Detect delimiter-based header at line 0 or Markdown table headers anywhere
+    let mut i = 0;
+    while i < lines.len() {
+        let (_, line) = lines[i];
+        let trimmed = line.trim();
+        let delim = if trimmed.starts_with('|') && trimmed.ends_with('|') {
+            Some('|')
+        } else if line.contains('\t') {
+            Some('\t')
+        } else if line.contains(',') {
+            Some(',')
+        } else {
+            None
+        };
+
+        if let Some(d) = delim {
+            let cols: Vec<&str> = if d == '|' {
+                let inner = trimmed.trim_matches('|');
+                inner.split('|').collect()
+            } else {
+                line.split(d).collect()
+            };
+            let fin_cols: Vec<usize> = cols
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| is_fin_header_name(c))
+                .map(|(idx, _)| idx)
+                .collect();
+
+            if !fin_cols.is_empty() {
+                let mut j = i + 1;
+                while j < lines.len() {
+                    let (row_off, row_line) = lines[j];
+                    let row_trim = row_line.trim();
+                    if row_trim.is_empty() {
+                        break;
+                    }
+                    if d == '|' {
+                        if !(row_trim.starts_with('|') && row_trim.ends_with('|')) {
+                            break;
+                        }
+                        if row_trim.chars().all(|c| "|:- \t".contains(c)) {
+                            j += 1;
+                            continue;
+                        }
+                    } else if !row_line.contains(d) {
+                        break;
+                    }
+
+                    // Scan cells with byte offsets
+                    let mut cell_start = if d == '|' {
+                        row_line.find('|').map(|p| p + 1).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let row_end_limit = if d == '|' {
+                        row_line.rfind('|').unwrap_or(row_line.len())
+                    } else {
+                        row_line.len()
+                    };
+                    let slice = &row_line[cell_start..row_end_limit];
+                    for (col_idx, cell) in slice.split(d).enumerate() {
+                        let cell_len = cell.len();
+                        if fin_cols.contains(&col_idx) {
+                            let ltrim = cell.trim_start();
+                            let lead = cell_len - ltrim.len();
+                            let rtrim = ltrim.trim_end();
+                            if is_numeric_cell(rtrim) {
+                                let abs_s = row_off + cell_start + lead;
+                                let abs_e = abs_s + rtrim.len();
+                                if !in_ranges(path_ranges, abs_s, abs_e)
+                                    && !overlaps_any(spans, abs_s, abs_e)
+                                {
+                                    spans.push(DetectedSpan {
+                                        start: abs_s,
+                                        end: abs_e,
+                                        category: Category::Fin,
+                                        layer: Layer::Layer1,
+                                        irreversible: false,
+                                        priority: 1,
+                                        score: 1.0,
+                                    });
+                                }
+                            }
+                        }
+                        cell_start += cell_len + d.len_utf8();
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    // 2. SQL INSERT INTO tbl (col1, col2, ...) VALUES (v1, v2, ...)
+    static SQL_RE: OnceLock<Regex> = OnceLock::new();
+    let sql_re = SQL_RE.get_or_init(|| {
+        Regex::new(r#"(?is)INSERT\s+INTO\s+[A-Za-z0-9_.`"]+\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)"#)
+            .unwrap()
+    });
+    for caps in sql_re.captures_iter(text) {
+        let (Some(cols_m), Some(vals_m)) = (caps.get(1), caps.get(2)) else {
+            continue;
+        };
+        let fin_cols: Vec<usize> = cols_m
+            .as_str()
+            .split(',')
+            .enumerate()
+            .filter(|(_, c)| is_fin_header_name(c))
+            .map(|(idx, _)| idx)
+            .collect();
+        if fin_cols.is_empty() {
+            continue;
+        }
+        let mut cur = vals_m.start();
+        for (idx, val) in vals_m.as_str().split(',').enumerate() {
+            let vlen = val.len();
+            if fin_cols.contains(&idx) {
+                let ltrim = val.trim_start();
+                let lead = vlen - ltrim.len();
+                let rtrim = ltrim.trim_end();
+                if is_numeric_cell(rtrim) {
+                    let abs_s = cur + lead;
+                    let abs_e = abs_s + rtrim.len();
+                    if !in_ranges(path_ranges, abs_s, abs_e) && !overlaps_any(spans, abs_s, abs_e) {
+                        spans.push(DetectedSpan {
+                            start: abs_s,
+                            end: abs_e,
+                            category: Category::Fin,
+                            layer: Layer::Layer1,
+                            irreversible: false,
+                            priority: 1,
+                            score: 1.0,
+                        });
+                    }
+                }
+            }
+            cur += vlen + 1;
+        }
+    }
+}
+
+pub fn parse_category_name(name: &str) -> Category {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "org" | "organization" => Category::Org,
+        "person" | "per" => Category::Person,
+        "project" | "prj" => Category::Project,
+        "email" | "mail" => Category::Email,
+        "phone" | "tel" => Category::Phone,
+        "address" | "addr" | "loc" => Category::Address,
+        "id" => Category::Id,
+        "fin" | "financial" | "money" => Category::Fin,
+        "key" | "secret" => Category::Key,
+        "entity" => Category::Entity,
+        _ => Category::Custom,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CustomPatternSpec {
+    pub regex: Regex,
+    pub category: Category,
+    pub columns: Vec<String>,
+}
+
+pub fn compile_custom_pattern(
+    pattern: &str,
+    category: &str,
+    columns: Vec<String>,
+) -> Result<CustomPatternSpec, String> {
+    let regex = Regex::new(pattern).map_err(|e| format!("Invalid custom_pattern '{pattern}': {e}"))?;
+    Ok(CustomPatternSpec {
+        regex,
+        category: parse_category_name(category),
+        columns,
+    })
+}
+
+pub fn compile_regex_list(patterns: &[String]) -> Result<Vec<Regex>, String> {
+    patterns
+        .iter()
+        .map(|p| Regex::new(p).map_err(|e| format!("Invalid exclude_pattern '{p}': {e}")))
+        .collect()
+}
+
+pub fn detect_custom_pattern_spans(text: &str, specs: &[CustomPatternSpec]) -> Vec<DetectedSpan> {
+    let mut out = Vec::new();
+    for spec in specs {
+        if spec.columns.is_empty() {
+            for m in spec.regex.find_iter(text) {
+                if m.end() > m.start() {
+                    out.push(DetectedSpan {
+                        start: m.start(),
+                        end: m.end(),
+                        category: spec.category,
+                        layer: Layer::Layer1,
+                        irreversible: false,
+                        priority: 2,
+                        score: 1.0,
+                    });
+                }
+            }
+        } else {
+            detect_table_custom_spans(text, spec, &mut out);
+        }
+    }
+    out
+}
+
+fn detect_table_custom_spans(text: &str, spec: &CustomPatternSpec, out: &mut Vec<DetectedSpan>) {
+    let mut lines: Vec<(usize, &str)> = Vec::new();
+    let mut offset = 0usize;
+    for raw_line in text.split_inclusive('\n') {
+        lines.push((offset, raw_line.trim_end_matches(['\r', '\n'])));
+        offset += raw_line.len();
+    }
+    if offset < text.len() {
+        lines.push((offset, &text[offset..]));
+    }
+    let col_targets: Vec<String> = spec.columns.iter().map(|c| c.trim().to_ascii_lowercase()).collect();
+
+    let mut i = 0;
+    while i < lines.len() {
+        let (_, line) = lines[i];
+        let trimmed = line.trim();
+        let delim = if trimmed.starts_with('|') && trimmed.ends_with('|') {
+            Some('|')
+        } else if line.contains('\t') {
+            Some('\t')
+        } else if line.contains(',') {
+            Some(',')
+        } else {
+            None
+        };
+        if let Some(d) = delim {
+            let cols: Vec<&str> = if d == '|' {
+                trimmed.trim_matches('|').split('|').collect()
+            } else {
+                line.split(d).collect()
+            };
+            let target_cols: Vec<usize> = cols
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    let lc = c.trim().trim_matches(|ch| ch == '"' || ch == '\'').to_ascii_lowercase();
+                    col_targets.iter().any(|t| lc == *t || lc.contains(t))
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            if !target_cols.is_empty() {
+                let mut j = i + 1;
+                while j < lines.len() {
+                    let (row_off, row_line) = lines[j];
+                    let row_trim = row_line.trim();
+                    if row_trim.is_empty() {
+                        break;
+                    }
+                    if d == '|' {
+                        if !(row_trim.starts_with('|') && row_trim.ends_with('|')) {
+                            break;
+                        }
+                        if row_trim.chars().all(|c| "|:- \t".contains(c)) {
+                            j += 1;
+                            continue;
+                        }
+                    } else if !row_line.contains(d) {
+                        break;
+                    }
+                    let mut cell_start = if d == '|' {
+                        row_line.find('|').map(|p| p + 1).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let row_end_limit = if d == '|' {
+                        row_line.rfind('|').unwrap_or(row_line.len())
+                    } else {
+                        row_line.len()
+                    };
+                    let slice = &row_line[cell_start..row_end_limit];
+                    for (col_idx, cell) in slice.split(d).enumerate() {
+                        let cell_len = cell.len();
+                        if target_cols.contains(&col_idx) {
+                            for m in spec.regex.find_iter(cell) {
+                                if m.end() > m.start() {
+                                    out.push(DetectedSpan {
+                                        start: row_off + cell_start + m.start(),
+                                        end: row_off + cell_start + m.end(),
+                                        category: spec.category,
+                                        layer: Layer::Layer1,
+                                        irreversible: false,
+                                        priority: 2,
+                                        score: 1.0,
+                                    });
+                                }
+                            }
+                        }
+                        cell_start += cell_len + d.len_utf8();
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CompiledPatternRules {
+    pub custom_patterns: Vec<CustomPatternSpec>,
+    pub exclude_terms: Vec<String>,
+    pub exclude_regexes: Vec<Regex>,
+}
+
+impl CompiledPatternRules {
+    pub fn compile(
+        custom: &[(&str, &str, Vec<String>)],
+        exclude_terms: Vec<String>,
+        exclude_patterns: &[String],
+    ) -> Result<Self, String> {
+        let mut custom_patterns = Vec::with_capacity(custom.len());
+        for (pat, cat, cols) in custom {
+            custom_patterns.push(compile_custom_pattern(pat, cat, cols.clone())?);
+        }
+        let exclude_regexes = compile_regex_list(exclude_patterns)?;
+        Ok(Self {
+            custom_patterns,
+            exclude_terms,
+            exclude_regexes,
+        })
+    }
+
+    pub fn detect_custom(&self, text: &str) -> Vec<DetectedSpan> {
+        if self.custom_patterns.is_empty() {
+            return Vec::new();
+        }
+        detect_custom_pattern_spans(text, &self.custom_patterns)
+    }
+
+    pub fn filter_excluded(&self, text: &str, spans: Vec<DetectedSpan>) -> Vec<DetectedSpan> {
+        filter_excluded_spans(text, spans, &self.exclude_terms, &self.exclude_regexes)
+    }
+}
+
+pub fn filter_excluded_spans(
+    text: &str,
+    spans: Vec<DetectedSpan>,
+    exclude_terms: &[String],
+    exclude_regexes: &[Regex],
+) -> Vec<DetectedSpan> {
+    if exclude_terms.is_empty() && exclude_regexes.is_empty() {
+        return spans;
+    }
+    spans
+        .into_iter()
+        .filter(|sp| {
+            if sp.layer == Layer::Layer0 {
+                return true;
+            }
+            let Some(slice) = text.get(sp.start..sp.end) else {
+                return true;
+            };
+            if exclude_terms.iter().any(|t| !t.is_empty() && t == slice) {
+                return false;
+            }
+            if exclude_regexes.iter().any(|re| re.is_match(slice)) {
+                return false;
+            }
+            true
+        })
+        .collect()
 }

@@ -45,6 +45,8 @@ pub struct SessionVault {
     category_counters: HashMap<Category, usize>,
     /// (Category, blake3(original)) -> token
     orig_to_token: HashMap<(Category, [u8; 32]), String>,
+    /// B16 (R7): (Category, blake3(normalized_variant)) -> token
+    norm_to_token: HashMap<(Category, [u8; 32]), String>,
     /// token -> (Category, original)
     token_to_orig: HashMap<String, (Category, Zeroizing<String>)>,
     used_tokens: HashSet<String>,
@@ -62,6 +64,7 @@ impl SessionVault {
             format,
             category_counters: HashMap::new(),
             orig_to_token: HashMap::new(),
+            norm_to_token: HashMap::new(),
             token_to_orig: HashMap::new(),
             used_tokens: HashSet::new(),
             last_access: Instant::now(),
@@ -135,8 +138,14 @@ impl SessionVault {
             let orig_slice = &text[span.start..span.end];
             let orig_hash = *blake3::hash(orig_slice.as_bytes()).as_bytes();
             let key = (span.category, orig_hash);
+            let norm_str = normalize_variant_key(span.category, orig_slice);
+            let norm_key = (!norm_str.is_empty())
+                .then(|| (span.category, *blake3::hash(norm_str.as_bytes()).as_bytes()));
             let orig_zero = Zeroizing::new(orig_slice.to_string());
             let token = if let Some(existing) = self.orig_to_token.get(&key) {
+                existing.clone()
+            } else if let Some(existing) = norm_key.as_ref().and_then(|nk| self.norm_to_token.get(nk)) {
+                self.orig_to_token.insert(key, existing.clone());
                 existing.clone()
             } else {
                 let mut counter = *self.category_counters.get(&span.category).unwrap_or(&0);
@@ -150,6 +159,9 @@ impl SessionVault {
                 self.category_counters.insert(span.category, counter);
                 self.used_tokens.insert(cand.clone());
                 self.orig_to_token.insert(key, cand.clone());
+                if let Some(nk) = norm_key {
+                    self.norm_to_token.entry(nk).or_insert_with(|| cand.clone());
+                }
                 self.token_to_orig
                     .insert(cand.clone(), (span.category, orig_zero.clone()));
                 cand
@@ -265,7 +277,8 @@ impl SessionVault {
             return UnmaskResult {
                 restored_text: text.to_string(),
                 restored_count: 0,
-                missing_tokens: Vec::new(),
+                missing_tokens: unmask_text(text, &[], strict).missing_tokens,
+                unused_tokens: Vec::new(),
             };
         }
         let mappings: Vec<TokenMapping> = self
@@ -336,6 +349,9 @@ pub struct VaultStore {
     /// Independent ledger immune to LRU/TTL eviction so local-only locks cannot be bypassed.
     locked_sessions: HashSet<String>,
     max_locked_sessions: usize,
+    /// B18: Track expired or LRU-evicted session IDs so unmask can report explicit expiry errors.
+    expired_sessions: HashSet<String>,
+    expired_order: VecDeque<String>,
 }
 
 impl VaultStore {
@@ -349,7 +365,28 @@ impl VaultStore {
             default_format,
             locked_sessions: HashSet::new(),
             max_locked_sessions: cap.saturating_mul(16).max(4096),
+            expired_sessions: HashSet::new(),
+            expired_order: VecDeque::new(),
         }
+    }
+
+    fn record_expired(&mut self, session_id: &str) {
+        if self.expired_sessions.insert(session_id.to_string()) {
+            self.expired_order.push_back(session_id.to_string());
+            while self.expired_order.len() > 4096 {
+                if let Some(old) = self.expired_order.pop_front() {
+                    self.expired_sessions.remove(&old);
+                }
+            }
+        }
+    }
+
+    pub fn is_session_expired_or_evicted(&self, session_id: &str) -> bool {
+        !self.vaults.contains_key(session_id) && self.expired_sessions.contains(session_id)
+    }
+
+    pub fn has_active_session(&self, session_id: &str) -> bool {
+        self.vaults.contains_key(session_id)
     }
 
     pub fn is_session_local_only_locked(&self, session_id: &str) -> bool {
@@ -385,16 +422,19 @@ impl VaultStore {
         for k in expired {
             self.vaults.remove(&k);
             self.lru.retain(|x| x != &k);
+            self.record_expired(&k);
         }
     }
 
     pub fn get_or_create_mut(&mut self, session_id: &str) -> &mut SessionVault {
         self.evict_expired();
+        self.expired_sessions.remove(session_id);
         let locked = self.locked_sessions.contains(session_id);
         if !self.vaults.contains_key(session_id) {
             while self.vaults.len() >= self.max_sessions {
                 if let Some(oldest) = self.lru.pop_front() {
                     self.vaults.remove(&oldest);
+                    self.record_expired(&oldest);
                 } else {
                     break;
                 }
@@ -442,4 +482,33 @@ fn has_ascii_word_boundaries(text: &str, start: usize, end: usize) -> bool {
         .map(|c| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(true);
     before_ok && after_ok
+}
+
+fn normalize_variant_key(cat: Category, s: &str) -> String {
+    if !matches!(cat, Category::Person | Category::Org | Category::Entity) {
+        return String::new();
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_whitespace() || ch == '\u{3000}' {
+            continue;
+        }
+        let mapped = match ch {
+            'Ａ'..='Ｚ' => ((ch as u32 - 'Ａ' as u32) as u8 + b'a') as char,
+            'ａ'..='ｚ' => ((ch as u32 - 'ａ' as u32) as u8 + b'a') as char,
+            '０'..='９' => ((ch as u32 - '０' as u32) as u8 + b'0') as char,
+            'A'..='Z' => ch.to_ascii_lowercase(),
+            _ => ch,
+        };
+        out.push(mapped);
+    }
+    if cat == Category::Person {
+        for h in ["様", "さん", "氏", "殿", "先生", "部長", "課長", "社長", "くん", "ちゃん"] {
+            if out.ends_with(h) && out.len() > h.len() {
+                out.truncate(out.len() - h.len());
+                break;
+            }
+        }
+    }
+    out
 }

@@ -9,6 +9,8 @@ pub struct AttachmentPolicy {
     pub max_text_bytes: u64,
     pub max_xlsx_bytes: u64,
     pub allow_hidden_sheets: bool,
+    pub allow_hidden_rows: bool,
+    pub reject_hardlinks: bool,
 }
 
 impl Default for AttachmentPolicy {
@@ -18,6 +20,8 @@ impl Default for AttachmentPolicy {
             max_text_bytes: 10 * 1024 * 1024, // 10 MB
             max_xlsx_bytes: 20 * 1024 * 1024, // 20 MB
             allow_hidden_sheets: false,
+            allow_hidden_rows: false,
+            reject_hardlinks: true,
         }
     }
 }

@@ -89,19 +89,19 @@ function makeMockHarness({ env = {}, files = {}, fetchImpl } = {}) {
   };
 }
 
-test('resolveTokenPath matches win_sec.rs precedence and normalizeEvent strips raw text', () => {
+test('resolveTokenPath matches win_sec.rs precedence and normalizeEvent strips raw text', async () => {
   const h1 = makeMockHarness({
     env: { SYKI_GATE_TOKEN_PATH: '/custom/tok', LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local' },
   });
-  assert.equal(resolveTokenPath(h1.$, {}), '/custom/tok');
+  assert.equal(await resolveTokenPath(h1.$, {}), '/custom/tok');
 
   const h2 = makeMockHarness({
     env: { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local\\' },
   });
-  assert.equal(resolveTokenPath(h2.$, {}), 'C:\\Users\\u\\AppData\\Local\\syki-gate\\session.token');
+  assert.equal(await resolveTokenPath(h2.$, {}), 'C:\\Users\\u\\AppData\\Local\\syki-gate\\session.token');
 
   const h3 = makeMockHarness({ env: { TMPDIR: '/var/tmp/' } });
-  assert.equal(resolveTokenPath(h3.$, {}), '/var/tmp/syki-gate/session.token');
+  assert.equal(await resolveTokenPath(h3.$, {}), '/var/tmp/syki-gate/session.token');
 
   const ev = normalizeEvent({
     ts: 1796570000,
@@ -127,7 +127,7 @@ test('session.start, command.run, AbovePrompt, Pane, 401 retry, and other reques
   let authed = false;
 
   const h = makeMockHarness({
-    env: { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local' },
+    env: { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local', ANTHROPIC_BASE_URL: 'http://127.0.0.1:8787' },
     files,
     fetchImpl: async (url, init) => {
       if (url.endsWith('/health')) {
@@ -248,7 +248,7 @@ test('/syki-gate mode command switches mode via POST /v1/mode and updates AboveP
   let serverMode = 'standard';
 
   const h = makeMockHarness({
-    env: { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local' },
+    env: { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local', ANTHROPIC_BASE_URL: 'http://127.0.0.1:8787' },
     files: { [tokPath]: 'tok-123' },
     fetchImpl: async (url, init) => {
       if (url.endsWith('/health')) {
@@ -289,6 +289,12 @@ test('/syki-gate mode command switches mode via POST /v1/mode and updates AboveP
   const tree = aboveHandler.fn(h.$, { component: 'AbovePrompt' }, () => null);
   const texts = tree.children.map((c) => c.text);
   assert.ok(texts.includes('syki::gate PII-OFF (L0 ON)'));
+
+  // Verify U4: without ANTHROPIC_BASE_URL and without recent last_proxy_at -> 経路外
+  modHandle.state.anthropicBaseUrl = null;
+  modHandle.state.lastProxyAt = null;
+  const outTree = aboveHandler.fn(h.$, { component: 'AbovePrompt' }, () => null);
+  assert.ok(outTree.children.some((c) => c.text.includes('経路外')));
 
   modHandle.stop();
 });

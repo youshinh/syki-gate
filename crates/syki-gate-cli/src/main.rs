@@ -84,6 +84,11 @@ fn main() {
                 }
             };
 
+            if let Err(e) = cfg.validate_startup() {
+                eprintln!("[syki-gate serve] Upstream URL validation failed (Fail-Closed): {e}");
+                std::process::exit(1);
+            }
+
             if cfg.routing.enabled
                 && cfg.routing.offload_target == config::OffloadTarget::LocalOpenAi
             {
@@ -107,7 +112,11 @@ fn main() {
                 && syki_filter_core::EnabledGroups::from_preset(cfg.preset).needs_layer2()
             {
                 let engine_cfg = PiiEngineConfig::from_dir(&cfg.model_dir, ort_dll);
-                match PiiWorkerHandle::spawn(engine_cfg, cfg.worker_queue_capacity) {
+                match PiiWorkerHandle::spawn_pool(
+                    engine_cfg,
+                    cfg.worker_queue_capacity,
+                    cfg.worker_count,
+                ) {
                     Ok(w) => Some(w),
                     Err(e) => {
                         eprintln!("[syki-gate serve] Layer 2 worker init failed (Fail-Closed): {e}");

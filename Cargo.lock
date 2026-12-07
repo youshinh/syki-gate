@@ -2180,6 +2180,7 @@ name = "syki-gate-engines"
 version = "0.1.0"
 dependencies = [
  "calamine",
+ "encoding_rs",
  "ort",
  "serde",
  "serde_json",
@@ -2188,6 +2189,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "windows-sys 0.59.0",
  "zip 2.6.1",
 ]
 
