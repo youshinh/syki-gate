@@ -1,6 +1,8 @@
-use crate::config::{OffloadTarget, SykiGateConfig};
+use crate::config::{
+    Layer0Policy, MediaPolicy, OffloadTarget, SykiGateConfig, TruncationPolicy,
+};
 use axum::body::Bytes;
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -17,6 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use syki_filter_core::layer0_secret::detect_layer0_spans;
 use syki_filter_core::layer1_rules::{detect_layer1_spans, DictEntry};
 use syki_filter_core::merge::merge_spans;
+use syki_filter_core::normalize::NormalizedText;
 use syki_filter_core::placeholder::PlaceholderFormat;
 use syki_filter_core::{DetectedSpan, EnabledGroups, FilterPreset};
 use syki_gate_core::attachment::{AttachmentExtractor, AttachmentPolicy};
@@ -27,8 +30,9 @@ use syki_gate_core::vault::{SessionMode, VaultStore};
 use syki_gate_engines::extractors::SafeAttachmentExtractor;
 use syki_gate_engines::worker::PiiWorkerHandle;
 use syki_gate_wire::anthropic::{
-    apply_lightweight_routing, decode_request_body, derive_session_id, patch_outbound_request,
-    rehydrate_inbound_response, MaskMode, WireError,
+    apply_lightweight_routing, decode_request_body_with_limit, derive_session_id,
+    patch_outbound_request_with_policy, rehydrate_inbound_response, MaskMode, MediaHandling,
+    WireError,
 };
 use syki_gate_wire::anthropic_to_openai::{
     convert_anthropic_to_openai, convert_openai_to_anthropic_response,
@@ -163,6 +167,7 @@ async fn host_origin_guard(
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    let body_limit = (state.config.max_request_bytes as usize).max(1024);
     Router::new()
         .route("/health", get(handle_health))
         .route("/mcp", post(handle_mcp))
@@ -171,6 +176,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/mode", post(handle_set_mode))
         .route("/v1/messages", post(handle_anthropic_messages))
         .route("/v1/messages/count_tokens", post(handle_anthropic_count_tokens))
+        .layer(DefaultBodyLimit::max(body_limit))
         .layer(middleware::from_fn_with_state(state.clone(), host_origin_guard))
         .with_state(state)
 }
@@ -393,54 +399,86 @@ async fn detect_all_spans(
     text: &str,
     enabled: Option<EnabledGroups>,
 ) -> Result<Vec<DetectedSpan>, String> {
+    let (spans, _) = detect_all_spans_with_meta(state, text, enabled).await?;
+    Ok(spans)
+}
+
+async fn detect_all_spans_with_meta(
+    state: &AppState,
+    text: &str,
+    enabled: Option<EnabledGroups>,
+) -> Result<(Vec<DetectedSpan>, bool), String> {
     if text.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
+    }
+    if text.len() as u64 > state.config.max_text_bytes {
+        return Err(format!(
+            "PayloadTooLarge: text length {} exceeds max_text_bytes {}",
+            text.len(),
+            state.config.max_text_bytes
+        ));
+    }
+
+    let norm = NormalizedText::new(text);
+    if norm.text.is_empty() {
+        return Ok((Vec::new(), false));
     }
 
     let Some(enabled) = enabled else {
         // BypassPii mode: skip Layer 1 & Layer 2, but ALWAYS enforce Layer 0 secret detection.
-        let all_spans = detect_layer0_spans(text);
-        return merge_spans(text, all_spans).map_err(|e| format!("Span merge error: {e}"));
+        let raw_spans = detect_layer0_spans(&norm.text);
+        let mapped = norm.map_spans(raw_spans);
+        let merged = merge_spans(text, mapped).map_err(|e| format!("Span merge error: {e}"))?;
+        return Ok((merged, false));
     };
 
     let cache_key = {
         let mut c = state.cache.lock().map_err(|_| "cache mutex poisoned".to_string())?;
         let key = c.compute_key(text, enabled, &state.dict_hash);
         if let Some(hit) = c.get(&key) {
-            return Ok(hit);
+            return Ok((hit, false));
         }
         key
     };
 
-    let mut all_spans = detect_layer0_spans(text);
+    let mut all_spans = detect_layer0_spans(&norm.text);
     all_spans.extend(detect_layer1_spans(
-        text,
+        &norm.text,
         &state.config.custom_dictionary,
         enabled,
     ));
 
+    let mut truncated = false;
     if state.config.enable_layer2 && enabled.needs_layer2() {
         let worker = state
             .worker
             .as_ref()
             .ok_or_else(|| "Layer 2 ONNX engine unavailable (Fail-Closed)".to_string())?;
-        let l2_spans = worker
-            .extract_spans(text.to_string())
+        let max_chars = (state.config.max_ner_chars > 0).then_some(state.config.max_ner_chars);
+        let l2_res = worker
+            .extract_spans_with_limit(norm.text.clone(), max_chars)
             .await
             .map_err(|e| format!("Layer 2 inference failed: {e}"))?;
-        for sp in l2_spans {
+        truncated = l2_res.truncated;
+        if truncated && state.config.on_truncated == TruncationPolicy::Block {
+            return Err("PayloadTooLarge: NER input truncated (on_truncated=block)".to_string());
+        }
+        for sp in l2_res.spans {
             if enabled.is_category_enabled(sp.category) {
                 all_spans.push(sp);
             }
         }
     }
 
-    let merged = merge_spans(text, all_spans).map_err(|e| format!("Span merge error: {e}"))?;
+    let mapped = norm.map_spans(all_spans);
+    let merged = merge_spans(text, mapped).map_err(|e| format!("Span merge error: {e}"))?;
 
-    if let Ok(mut c) = state.cache.lock() {
-        c.insert(cache_key, merged.clone());
+    if !truncated {
+        if let Ok(mut c) = state.cache.lock() {
+            c.insert(cache_key, merged.clone());
+        }
     }
-    Ok(merged)
+    Ok((merged, truncated))
 }
 
 async fn handle_mcp(
@@ -819,7 +857,12 @@ async fn proxy_anthropic(
         .get(header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok());
 
-    let decoded = match decode_request_body(&raw_body, ct, ce) {
+    let decoded = match decode_request_body_with_limit(
+        &raw_body,
+        ct,
+        ce,
+        state.config.max_request_bytes as usize,
+    ) {
         Ok(b) => b,
         Err(WireError::Forbidden(msg)) => return (StatusCode::FORBIDDEN, msg).into_response(),
         Err(WireError::UnsupportedEncoding(enc)) => {
@@ -909,6 +952,13 @@ async fn proxy_anthropic(
         .await;
     }
 
+    let media_handling = match state.config.media_policy {
+        MediaPolicy::Block => MediaHandling::ReplaceWithNotice,
+        MediaPolicy::Pass => MediaHandling::Pass,
+        MediaPolicy::PassWithWarning => MediaHandling::PassWithWarning,
+    };
+    let truncated_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
     // Phase 1 (unlocked): precompute Layer 0/1/2 spans without holding `vaults` mutex
     let precomputed = Arc::new(AsyncMutex::new(HashMap::<String, Vec<DetectedSpan>>::new()));
     {
@@ -916,21 +966,32 @@ async fn proxy_anthropic(
         let mut scratch_vault = syki_gate_core::vault::SessionVault::new(PlaceholderFormat::default());
         let state_ref = Arc::clone(&state);
         let pre_ref = Arc::clone(&precomputed);
-        let pre_res = patch_outbound_request(&mut scan_clone, &mut scratch_vault, mode, |txt| {
-            let st = Arc::clone(&state_ref);
-            let pre = Arc::clone(&pre_ref);
-            async move {
-                {
-                    let map = pre.lock().await;
-                    if let Some(cached) = map.get(&txt) {
-                        return Ok(cached.clone());
+        let trunc_ref = Arc::clone(&truncated_flag);
+        let pre_res = patch_outbound_request_with_policy(
+            &mut scan_clone,
+            &mut scratch_vault,
+            mode,
+            media_handling,
+            |txt| {
+                let st = Arc::clone(&state_ref);
+                let pre = Arc::clone(&pre_ref);
+                let tr = Arc::clone(&trunc_ref);
+                async move {
+                    {
+                        let map = pre.lock().await;
+                        if let Some(cached) = map.get(&txt) {
+                            return Ok(cached.clone());
+                        }
                     }
+                    let (spans, is_trunc) = detect_all_spans_with_meta(&st, &txt, enabled).await?;
+                    if is_trunc {
+                        tr.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    pre.lock().await.insert(txt, spans.clone());
+                    Ok(spans)
                 }
-                let spans = detect_all_spans(&st, &txt, enabled).await?;
-                pre.lock().await.insert(txt, spans.clone());
-                Ok(spans)
-            }
-        })
+            },
+        )
         .await;
         match pre_res {
             Ok(_) => {}
@@ -942,6 +1003,9 @@ async fn proxy_anthropic(
                 )
                     .into_response()
             }
+            Err(WireError::Detection(msg)) if msg.starts_with("PayloadTooLarge:") => {
+                return (StatusCode::PAYLOAD_TOO_LARGE, msg).into_response();
+            }
             Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
         }
     }
@@ -951,7 +1015,7 @@ async fn proxy_anthropic(
         let pre_map = precomputed.lock().await;
         let mut vaults = state.vaults.lock().await;
         let vault = vaults.get_or_create_mut(&session_id);
-        patch_outbound_request(&mut json_body, vault, mode, |txt| {
+        patch_outbound_request_with_policy(&mut json_body, vault, mode, media_handling, |txt| {
             let spans = pre_map.get(&txt).cloned().unwrap_or_default();
             std::future::ready(Ok(spans))
         })
@@ -972,8 +1036,9 @@ async fn proxy_anthropic(
     };
 
     let cat_vec: Vec<String> = stats.categories.into_iter().collect();
+    let is_truncated = truncated_flag.load(std::sync::atomic::Ordering::Relaxed);
 
-    if state.config.routing.block_on_layer0_secret && stats.has_layer0_secret {
+    if state.config.routing.on_layer0_secret == Layer0Policy::Block && stats.has_layer0_secret {
         emit_event_meta(
             &state,
             path,
@@ -1048,12 +1113,12 @@ async fn proxy_anthropic(
                 | "accept-encoding"
                 | "content-type"
                 | "x-syki-session"
-                | "authorization"
                 | "cookie"
                 | "proxy-authorization"
                 | "connection"
                 | "transfer-encoding"
-        ) {
+        ) || (!state.config.forward_authorization && lower == "authorization")
+        {
             continue;
         }
         if let Ok(r_name) = reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes()) {
@@ -1093,6 +1158,18 @@ async fn proxy_anthropic(
                 passthrough_headers.insert(h_name, h_val);
             }
         }
+    }
+    if is_truncated {
+        passthrough_headers.insert(
+            HeaderName::from_static("x-syki-truncated"),
+            HeaderValue::from_static("1"),
+        );
+    }
+    if stats.media_warning {
+        passthrough_headers.insert(
+            HeaderName::from_static("x-syki-media-warning"),
+            HeaderValue::from_static("1"),
+        );
     }
 
     if !status.is_success() {

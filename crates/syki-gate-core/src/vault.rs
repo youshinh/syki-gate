@@ -106,9 +106,13 @@ impl SessionVault {
 
     /// Assign placeholders to `merged_spans` using this session's append-only bijective map.
     /// Existing `(category, original)` entries reuse their previously assigned token.
+    /// D1: Any previously detected vault entries are also matched across the rest of `text`.
     pub fn apply_spans(&mut self, text: &str, merged_spans: &[DetectedSpan]) -> MaskResult {
         self.touch();
-        if text.is_empty() || merged_spans.is_empty() {
+        let allow_vault_recall = self.mode_override != Some(SessionMode::BypassPii);
+        if text.is_empty()
+            || (merged_spans.is_empty() && (!allow_vault_recall || self.token_to_orig.is_empty()))
+        {
             return MaskResult {
                 masked_text: text.to_string(),
                 mappings: Vec::new(),
@@ -116,13 +120,16 @@ impl SessionVault {
             };
         }
 
-        let mut replacements: Vec<String> = Vec::with_capacity(merged_spans.len());
+        let mut resolved_spans: Vec<(usize, usize, String)> =
+            Vec::with_capacity(merged_spans.len());
         let mut counts: HashMap<String, (Category, Zeroizing<String>, usize)> = HashMap::new();
         let mut ordered_tokens: Vec<String> = Vec::new();
+        let mut covered: Vec<(usize, usize)> = Vec::with_capacity(merged_spans.len() + 8);
 
         for span in merged_spans {
+            covered.push((span.start, span.end));
             if span.irreversible {
-                replacements.push(IRREVERSIBLE_MASK.to_string());
+                resolved_spans.push((span.start, span.end, IRREVERSIBLE_MASK.to_string()));
                 continue;
             }
             let orig_slice = &text[span.start..span.end];
@@ -154,15 +161,78 @@ impl SessionVault {
                 ordered_tokens.push(token.clone());
                 counts.insert(token.clone(), (span.category, orig_zero, 1));
             }
-            replacements.push(token);
+            resolved_spans.push((span.start, span.end, token));
         }
+
+        // Pass 2 (D1): Recall any known vault entries across uncovered regions of `text`.
+        if allow_vault_recall && !self.token_to_orig.is_empty() {
+            // Protect existing `[[...]]` placeholders already present in `text`
+            let mut search_from = 0;
+            while let Some(rel) = text[search_from..].find("[[") {
+                let s = search_from + rel;
+                if let Some(end_rel) = text[s + 2..].find("]]") {
+                    let e = s + 2 + end_rel + 2;
+                    covered.push((s, e));
+                    search_from = e;
+                } else {
+                    break;
+                }
+            }
+
+            let mut entries: Vec<(String, Category, String)> = self
+                .token_to_orig
+                .iter()
+                .filter(|(_, (_, orig))| orig.chars().count() >= 2)
+                .map(|(tok, (cat, orig))| ((**orig).clone(), *cat, tok.clone()))
+                .collect();
+            // Longer originals first so e.g. "株式会社アルファ" matches before "アルファ"
+            entries.sort_by(|a, b| {
+                b.0.len()
+                    .cmp(&a.0.len())
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+
+            for (orig, cat, tok) in entries {
+                let is_ascii_word = orig.is_ascii()
+                    && orig.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                let mut pos = 0;
+                while pos < text.len() {
+                    let Some(rel) = text[pos..].find(&orig) else {
+                        break;
+                    };
+                    let s = pos + rel;
+                    let e = s + orig.len();
+                    pos = e;
+
+                    if is_ascii_word && !has_ascii_word_boundaries(text, s, e) {
+                        continue;
+                    }
+                    if overlaps_any(&covered, s, e) {
+                        continue;
+                    }
+                    covered.push((s, e));
+                    if let Some(entry) = counts.get_mut(&tok) {
+                        entry.2 += 1;
+                    } else {
+                        ordered_tokens.push(tok.clone());
+                        counts.insert(tok.clone(), (cat, Zeroizing::new(orig.clone()), 1));
+                    }
+                    resolved_spans.push((s, e, tok.clone()));
+                }
+            }
+        }
+
+        resolved_spans.sort_by_key(|(s, _, _)| *s);
 
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0;
-        for (span, repl) in merged_spans.iter().zip(replacements.iter()) {
-            out.push_str(&text[cursor..span.start]);
+        for (start, end, repl) in &resolved_spans {
+            if *start < cursor {
+                continue;
+            }
+            out.push_str(&text[cursor..*start]);
             out.push_str(repl);
-            cursor = span.end;
+            cursor = *end;
         }
         out.push_str(&text[cursor..]);
 
@@ -181,7 +251,7 @@ impl SessionVault {
         MaskResult {
             masked_text: out,
             mappings,
-            hit_count: merged_spans.len(),
+            hit_count: resolved_spans.len(),
         }
     }
 
@@ -354,4 +424,22 @@ impl VaultStore {
     pub fn session_mode(&self, session_id: &str) -> Option<SessionMode> {
         self.vaults.get(session_id).and_then(|v| v.mode())
     }
+}
+
+fn overlaps_any(covered: &[(usize, usize)], start: usize, end: usize) -> bool {
+    covered.iter().any(|&(cs, ce)| start < ce && cs < end)
+}
+
+fn has_ascii_word_boundaries(text: &str, start: usize, end: usize) -> bool {
+    let before_ok = text[..start]
+        .chars()
+        .next_back()
+        .map(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(true);
+    let after_ok = text[end..]
+        .chars()
+        .next()
+        .map(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(true);
+    before_ok && after_ok
 }

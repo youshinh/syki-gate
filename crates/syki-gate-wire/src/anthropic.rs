@@ -32,11 +32,21 @@ pub enum MaskMode {
     EphemeralReadOnly,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaHandling {
+    FailClosed,
+    ReplaceWithNotice,
+    Pass,
+    PassWithWarning,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct PatchStats {
     pub hit_count: usize,
     pub categories: BTreeSet<String>,
     pub has_layer0_secret: bool,
+    pub media_replaced_count: usize,
+    pub media_warning: bool,
 }
 
 struct EphemeralOverlay {
@@ -118,6 +128,15 @@ pub fn decode_request_body(
     content_type: Option<&str>,
     content_encoding: Option<&str>,
 ) -> Result<Vec<u8>, WireError> {
+    decode_request_body_with_limit(raw, content_type, content_encoding, MAX_DECOMPRESSED_BYTES)
+}
+
+pub fn decode_request_body_with_limit(
+    raw: &[u8],
+    content_type: Option<&str>,
+    content_encoding: Option<&str>,
+    max_decompressed_bytes: usize,
+) -> Result<Vec<u8>, WireError> {
     if let Some(ct) = content_type {
         if ct.to_ascii_lowercase().contains("multipart/form-data") {
             return Err(WireError::Forbidden(
@@ -136,12 +155,12 @@ pub fn decode_request_body(
 
     if enc == "gzip" {
         let decoder = GzDecoder::new(raw);
-        let mut limited = decoder.take((MAX_DECOMPRESSED_BYTES + 1) as u64);
+        let mut limited = decoder.take((max_decompressed_bytes + 1) as u64);
         let mut out = Vec::new();
         limited
             .read_to_end(&mut out)
             .map_err(|e| WireError::BadJson(format!("gzip decode error: {e}")))?;
-        if out.len() > MAX_DECOMPRESSED_BYTES {
+        if out.len() > max_decompressed_bytes {
             return Err(WireError::Forbidden(
                 "gzip payload exceeds maximum decompressed size".to_string(),
             ));
@@ -289,6 +308,7 @@ async fn patch_content_array<F, Fut>(
     arr: &mut Vec<Value>,
     vault: &mut SessionVault,
     mode: MaskMode,
+    media: MediaHandling,
     overlay: &mut EphemeralOverlay,
     stats: &mut PatchStats,
     detect: &mut F,
@@ -310,9 +330,7 @@ where
                 continue;
             }
             "image" | "document" => {
-                return Err(WireError::Forbidden(format!(
-                    "Base64/binary '{btype}' block is blocked by default (Fail-Closed)"
-                )));
+                handle_media_block(block, &btype, media, stats)?;
             }
             "text" => {
                 if let Some(Value::String(txt)) = block.get_mut("text") {
@@ -335,11 +353,11 @@ where
                                 let stype = item
                                     .get("type")
                                     .and_then(|t| t.as_str())
-                                    .unwrap_or("");
+                                    .unwrap_or("")
+                                    .to_string();
                                 if stype == "image" || stype == "document" {
-                                    return Err(WireError::Forbidden(format!(
-                                        "Base64/binary '{stype}' inside tool_result is blocked (Fail-Closed)"
-                                    )));
+                                    handle_media_block(item, &stype, media, stats)?;
+                                    continue;
                                 }
                                 if stype == "thinking" || stype == "redacted_thinking" {
                                     continue;
@@ -371,12 +389,57 @@ where
     Ok(())
 }
 
+fn handle_media_block(
+    block: &mut Value,
+    btype: &str,
+    media: MediaHandling,
+    stats: &mut PatchStats,
+) -> Result<(), WireError> {
+    match media {
+        MediaHandling::FailClosed => Err(WireError::Forbidden(format!(
+            "Base64/binary '{btype}' block is blocked by default (Fail-Closed)"
+        ))),
+        MediaHandling::ReplaceWithNotice => {
+            let mt = block
+                .get("source")
+                .and_then(|s| s.get("media_type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("binary");
+            *block = serde_json::json!({
+                "type": "text",
+                "text": format!("[メディア除去: {btype} ({mt})]")
+            });
+            stats.media_replaced_count += 1;
+            Ok(())
+        }
+        MediaHandling::Pass => Ok(()),
+        MediaHandling::PassWithWarning => {
+            stats.media_warning = true;
+            Ok(())
+        }
+    }
+}
+
 /// Surgically patch outbound Anthropic `/v1/messages` or `/v1/messages/count_tokens` JSON
 /// while preserving key order (`preserve_order`) and leaving unknown fields/blocks intact.
 pub async fn patch_outbound_request<F, Fut>(
     body: &mut Value,
     vault: &mut SessionVault,
     mode: MaskMode,
+    detect: F,
+) -> Result<PatchStats, WireError>
+where
+    F: FnMut(String) -> Fut + Send,
+    Fut: Future<Output = Result<Vec<DetectedSpan>, String>> + Send,
+{
+    patch_outbound_request_with_policy(body, vault, mode, MediaHandling::FailClosed, detect).await
+}
+
+pub async fn patch_outbound_request_with_policy<F, Fut>(
+    body: &mut Value,
+    vault: &mut SessionVault,
+    mode: MaskMode,
+    media: MediaHandling,
     mut detect: F,
 ) -> Result<PatchStats, WireError>
 where
@@ -393,7 +456,7 @@ where
                     .await?;
             }
             Value::Array(arr) => {
-                patch_content_array(arr, vault, mode, &mut overlay, &mut stats, &mut detect)
+                patch_content_array(arr, vault, mode, media, &mut overlay, &mut stats, &mut detect)
                     .await?;
             }
             _ => {}
@@ -440,6 +503,7 @@ where
                             arr,
                             vault,
                             mode,
+                            media,
                             &mut overlay,
                             &mut stats,
                             &mut detect,

@@ -12,12 +12,39 @@ pub enum OffloadTarget {
     LocalOpenAi,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Layer0Policy {
+    #[default]
+    Redact,
+    Block,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaPolicy {
+    #[default]
+    Block,
+    Pass,
+    PassWithWarning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TruncationPolicy {
+    #[default]
+    Warn,
+    Block,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutingConfig {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_enable_layer2")]
     pub block_on_layer0_secret: bool,
+    #[serde(default)]
+    pub on_layer0_secret: Layer0Policy,
     #[serde(default)]
     pub offload_target: OffloadTarget,
     #[serde(default)]
@@ -35,6 +62,7 @@ impl Default for RoutingConfig {
         Self {
             enabled: false,
             block_on_layer0_secret: true,
+            on_layer0_secret: Layer0Policy::Redact,
             offload_target: OffloadTarget::SameWire,
             lightweight_model: None,
             offload_no_tools_max_tokens: None,
@@ -113,6 +141,16 @@ pub struct SykiGateConfig {
     pub max_text_bytes: u64,
     #[serde(default = "default_max_xlsx_bytes")]
     pub max_xlsx_bytes: u64,
+    #[serde(default = "default_max_request_bytes")]
+    pub max_request_bytes: u64,
+    #[serde(default = "default_forward_authorization")]
+    pub forward_authorization: bool,
+    #[serde(default)]
+    pub media_policy: MediaPolicy,
+    #[serde(default)]
+    pub on_truncated: TruncationPolicy,
+    #[serde(default = "default_max_ner_chars")]
+    pub max_ner_chars: usize,
     #[serde(default)]
     pub routing: RoutingConfig,
 }
@@ -168,6 +206,18 @@ fn default_max_xlsx_bytes() -> u64 {
     20 * 1024 * 1024
 }
 
+fn default_max_request_bytes() -> u64 {
+    32 * 1024 * 1024
+}
+
+fn default_forward_authorization() -> bool {
+    true
+}
+
+fn default_max_ner_chars() -> usize {
+    200_000
+}
+
 impl Default for SykiGateConfig {
     fn default() -> Self {
         Self {
@@ -186,6 +236,11 @@ impl Default for SykiGateConfig {
             worker_queue_capacity: default_worker_queue_capacity(),
             max_text_bytes: default_max_text_bytes(),
             max_xlsx_bytes: default_max_xlsx_bytes(),
+            max_request_bytes: default_max_request_bytes(),
+            forward_authorization: default_forward_authorization(),
+            media_policy: MediaPolicy::Block,
+            on_truncated: TruncationPolicy::Warn,
+            max_ner_chars: default_max_ner_chars(),
             routing: RoutingConfig::default(),
         }
     }

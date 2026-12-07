@@ -62,6 +62,12 @@ pub struct Utf16Span {
     pub score: f32,
 }
 
+#[derive(Debug, Clone)]
+pub struct Layer2ExtractResult {
+    pub spans: Vec<DetectedSpan>,
+    pub truncated: bool,
+}
+
 pub struct PiiEngine {
     session: Session,
     tokenizer: Tokenizer,
@@ -94,8 +100,11 @@ impl PiiEngine {
 
         let env = init_ort_env(config.ort_lib_path.as_deref())?;
 
-        let tokenizer = Tokenizer::from_file(&config.tokenizer_path)
+        let mut tokenizer = Tokenizer::from_file(&config.tokenizer_path)
             .map_err(|e| FilterError::Tokenizer(format!("{e}")))?;
+        // B25: Disable any tokenizer-level truncation (e.g. max_length=512 in tokenizer.json)
+        // so the full text enters our sliding-window inference loop.
+        let _ = tokenizer.with_truncation(None);
 
         let intra = config.intra_threads.clamp(1, 16);
         let inter = config.inter_threads.clamp(1, 8);
@@ -126,13 +135,36 @@ impl PiiEngine {
 
     /// Extract Layer 2 spans using UTF-8 byte offsets.
     pub fn extract_spans(&mut self, text: &str) -> Result<Vec<DetectedSpan>, FilterError> {
+        Ok(self.extract_spans_with_limit(text, None)?.spans)
+    }
+
+    /// Extract Layer 2 spans with an optional character limit for truncation detection (D3).
+    pub fn extract_spans_with_limit(
+        &mut self,
+        text: &str,
+        max_chars: Option<usize>,
+    ) -> Result<Layer2ExtractResult, FilterError> {
         if text.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Layer2ExtractResult {
+                spans: Vec::new(),
+                truncated: false,
+            });
         }
+
+        let (eval_text, truncated) = match max_chars {
+            Some(limit) if limit > 0 => {
+                if let Some((byte_idx, _)) = text.char_indices().nth(limit) {
+                    (&text[..byte_idx], true)
+                } else {
+                    (text, false)
+                }
+            }
+            _ => (text, false),
+        };
 
         let enc = self
             .tokenizer
-            .encode(text, true)
+            .encode(eval_text, true)
             .map_err(|e| FilterError::Tokenizer(format!("encode: {e}")))?;
 
         let all_ids = enc.get_ids();
@@ -293,20 +325,20 @@ impl PiiEngine {
         let mut out = Vec::with_capacity(raw_spans.len());
         for sp in raw_spans {
             let (ts, te) =
-                trim_span_edges_and_honorifics(text, sp.b_start, sp.b_end, &sp.label);
+                trim_span_edges_and_honorifics(eval_text, sp.b_start, sp.b_end, &sp.label);
             if te <= ts {
                 continue;
             }
-            if !text.is_char_boundary(ts) {
+            if !eval_text.is_char_boundary(ts) {
                 return Err(FilterError::InvalidUtf8Boundary {
                     offset: ts,
-                    len: text.len(),
+                    len: eval_text.len(),
                 });
             }
-            if !text.is_char_boundary(te) {
+            if !eval_text.is_char_boundary(te) {
                 return Err(FilterError::InvalidUtf8Boundary {
                     offset: te,
-                    len: text.len(),
+                    len: eval_text.len(),
                 });
             }
             let cat = Category::from_label_str(&sp.label).unwrap_or(Category::Entity);
@@ -321,7 +353,10 @@ impl PiiEngine {
             });
         }
 
-        Ok(out)
+        Ok(Layer2ExtractResult {
+            spans: out,
+            truncated,
+        })
     }
 }
 

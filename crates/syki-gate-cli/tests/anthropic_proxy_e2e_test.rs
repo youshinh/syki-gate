@@ -522,32 +522,49 @@ async fn test_7_fail_closed_binary_encoding_and_gzip() {
     let client = reqwest::Client::new();
 
     // Base64 image -> 403
+    // Base64 image under default media_policy=block -> replaced with notice text and forwarded (200)
     let r_img = client
         .post(format!("{proxy_url}/v1/messages"))
         .json(&json!({
             "messages": [{
                 "role": "user",
-                "content": [{ "type": "image", "source": { "type": "base64", "data": "AAAA" } }]
+                "content": [{ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AAAA" } }]
             }]
         }))
         .send()
         .await
         .unwrap();
-    assert_eq!(r_img.status(), 403);
+    assert_eq!(r_img.status(), 200);
+    {
+        let rec = up_st.recorded.lock().unwrap().pop().unwrap();
+        assert_eq!(rec.json_body["messages"][0]["content"][0]["type"], "text");
+        assert!(rec.json_body["messages"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[メディア除去: image"));
+    }
 
-    // Base64 document (PDF) -> 403
+    // Base64 document (PDF) under default media_policy=block -> replaced with notice text and forwarded (200)
     let r_doc = client
         .post(format!("{proxy_url}/v1/messages"))
         .json(&json!({
             "messages": [{
                 "role": "user",
-                "content": [{ "type": "document", "source": { "type": "base64", "data": "JVBERi0=" } }]
+                "content": [{ "type": "document", "source": { "type": "base64", "media_type": "application/pdf", "data": "JVBERi0=" } }]
             }]
         }))
         .send()
         .await
         .unwrap();
-    assert_eq!(r_doc.status(), 403);
+    assert_eq!(r_doc.status(), 200);
+    {
+        let rec = up_st.recorded.lock().unwrap().pop().unwrap();
+        assert_eq!(rec.json_body["messages"][0]["content"][0]["type"], "text");
+        assert!(rec.json_body["messages"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[メディア除去: document"));
+    }
 
     // multipart/form-data -> 403
     let r_mp = client
@@ -608,6 +625,7 @@ async fn test_9_layer0_block_and_lightweight_routing() {
         routing: RoutingConfig {
             enabled: true,
             block_on_layer0_secret: true,
+            on_layer0_secret: syki_gate_cli::config::Layer0Policy::Block,
             lightweight_model: Some("claude-haiku-4-5-20251001".to_string()),
             offload_no_tools_max_tokens: Some(1024),
             ..Default::default()
@@ -817,6 +835,7 @@ async fn test_10_phase2b2_local_openai_offload_and_one_way_ratchet() {
         routing: RoutingConfig {
             enabled: true,
             block_on_layer0_secret: true,
+            on_layer0_secret: syki_gate_cli::config::Layer0Policy::Block,
             offload_target: OffloadTarget::LocalOpenAi,
             lightweight_model: None,
             offload_no_tools_max_tokens: Some(1024),
@@ -1056,6 +1075,7 @@ async fn test_11_p0_p1_ratchet_bypass_schema_thinking_and_sse_error() {
         routing: RoutingConfig {
             enabled: true,
             block_on_layer0_secret: true,
+            on_layer0_secret: syki_gate_cli::config::Layer0Policy::Block,
             offload_target: OffloadTarget::LocalOpenAi,
             lightweight_model: None,
             offload_no_tools_max_tokens: Some(1024),
@@ -1201,10 +1221,11 @@ async fn test_dynamic_mode_bypass_pii_keeps_layer0_403() {
         assert_eq!(rec.json_body["messages"][0]["content"], "株式会社アルファの件");
     }
 
-    // 3. Layer 0 secret MUST STILL BE BLOCKED 403 even in bypass_pii
+    // 3. Layer 0 secret MUST STILL BE REDACTED even in bypass_pii (default redact mode)
     let r_secret = client
         .post(format!("{proxy_url}/v1/messages"))
         .header("X-Syki-Session", "sess-dyn")
+        .header("Authorization", "Bearer oauth-test-token")
         .json(&json!({
             "model": "claude-sonnet-4-5",
             "max_tokens": 256,
@@ -1213,7 +1234,17 @@ async fn test_dynamic_mode_bypass_pii_keeps_layer0_403() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r_secret.status(), 403);
+    assert_eq!(r_secret.status(), 200);
+    {
+        let rec = up_st.recorded.lock().unwrap().pop().unwrap();
+        let sent = rec.json_body["messages"][0]["content"].as_str().unwrap();
+        assert!(!sent.contains("ghp_1234567890abcdef1234567890abcdef1234"));
+        assert!(sent.contains("[秘密除去]"));
+        assert_eq!(
+            rec.headers.get("authorization").map(|s| s.as_str()),
+            Some("Bearer oauth-test-token")
+        );
+    }
 
     // 4. Reset to default -> PII masking resumes
     let m_reset = client

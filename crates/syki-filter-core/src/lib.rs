@@ -2,6 +2,7 @@ pub mod layer0_secret;
 pub mod layer1_rules;
 pub mod layer2_ort;
 pub mod merge;
+pub mod normalize;
 pub mod placeholder;
 
 use serde::{Deserialize, Serialize};

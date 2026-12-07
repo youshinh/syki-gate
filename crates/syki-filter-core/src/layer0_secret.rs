@@ -3,7 +3,7 @@ use regex::Regex;
 use serde_json::Value;
 use std::sync::OnceLock;
 
-pub const SECRET_WORDS: [&str; 11] = [
+pub const SECRET_WORDS: [&str; 14] = [
     "apikey",
     "api_key",
     "api-key",
@@ -11,10 +11,13 @@ pub const SECRET_WORDS: [&str; 11] = [
     "secret",
     "password",
     "passwd",
+    "pwd",
     "authorization",
     "private_key",
     "access_key",
     "credential",
+    "パスワード",
+    "暗証番号",
 ];
 
 pub const SECRET_QUERY_PARAMS: [&str; 5] = ["key", "sig", "signature", "auth", "authorization"];
@@ -175,6 +178,8 @@ fn walk_json(val: &Value, under_secret: bool, depth: usize) -> Value {
 pub fn detect_layer0_spans(text: &str) -> Vec<DetectedSpan> {
     let mut spans = Vec::new();
     detect_url_secret_spans(text, &mut spans);
+    detect_oracle_userpass_spans(text, &mut spans);
+    detect_service_token_spans(text, &mut spans);
     detect_kv_secret_spans(text, &mut spans);
     spans
 }
@@ -193,10 +198,64 @@ fn kv_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?:^|[\s,{(\["'])([A-Za-z0-9_.-]*(?:apikey|api_key|api-key|secret|password|passwd|token|authorization|private_key|access_key|credential)[A-Za-z0-9_.-]*)(?:["'])?\s*[:=]\s*(?:"((?:[^"\\\r\n]|\\.){4,})"|'((?:[^'\\\r\n]|\\.){4,})'|((?:Bearer|Basic|Token)[ \t]+[^\s,;}\]"'\r\n]{4,})|([^\s,;}\]"'\r\n]{6,}))"#,
+            r#"(?i)(?:^|[\s,;:{(\["'])([A-Za-z0-9_.\-\u3040-\u30FF\u4E00-\u9FFF]*(?:apikey|api_key|api-key|secret|password|passwd|pwd|token|authorization|private_key|access_key|credential|パスワード|暗証番号)[A-Za-z0-9_.\-\u3040-\u30FF\u4E00-\u9FFF]*)(?:["'])?(?:\s*[:=：]\s*|\s*(?:は|が)\s+)(?:"((?:[^"\\\r\n]|\\.){4,})"|'((?:[^'\\\r\n]|\\.){4,})'|((?:Bearer|Basic|Token)[ \t]+[^\s,;}\]"'\r\n]{4,})|([^\s,;}\]"'\r\n]{4,}))"#,
         )
         .unwrap()
     })
+}
+
+fn oracle_userpass_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?:^|[\s"'`(,;])([A-Za-z0-9_.-]{1,64})/([^\s/@:;"'`(),]{3,64})@(?://)?[A-Za-z0-9_.-]+(?::\d+)?(?:/[A-Za-z0-9_.-]+)?"#,
+        )
+        .unwrap()
+    })
+}
+
+fn service_secret_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?:sk_(?:live|test)_[A-Za-z0-9]{16,}|rk_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|https://hooks\.slack\.com/services/T[A-Za-z0-9_]+/B[A-Za-z0-9_]+/[A-Za-z0-9_]+)"#,
+        )
+        .unwrap()
+    })
+}
+
+fn detect_oracle_userpass_spans(text: &str, out: &mut Vec<DetectedSpan>) {
+    for caps in oracle_userpass_regex().captures_iter(text) {
+        if let (Some(u), Some(p)) = (caps.get(1), caps.get(2)) {
+            // Skip URL schemes like http:// already handled by detect_url_secret_spans
+            if u.as_str().ends_with(':') {
+                continue;
+            }
+            out.push(DetectedSpan {
+                start: p.start(),
+                end: p.end(),
+                category: Category::Key,
+                layer: Layer::Layer0,
+                irreversible: true,
+                priority: 95,
+                score: 1.0,
+            });
+        }
+    }
+}
+
+fn detect_service_token_spans(text: &str, out: &mut Vec<DetectedSpan>) {
+    for m in service_secret_regex().find_iter(text) {
+        out.push(DetectedSpan {
+            start: m.start(),
+            end: m.end(),
+            category: Category::Key,
+            layer: Layer::Layer0,
+            irreversible: true,
+            priority: 95,
+            score: 1.0,
+        });
+    }
 }
 
 fn detect_url_secret_spans(text: &str, out: &mut Vec<DetectedSpan>) {
