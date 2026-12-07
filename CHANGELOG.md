@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.1] - 2026-12-07
+
+### Fixes & Performance (from v0.4.0 Re-Evaluation Feedback)
+- **N1 (Regression)**: Required at least one digit in `re_fin_labeled` so CSV headers like `単価,品番` no longer match `,` as a financial span.
+- **N2 (B5)**: Changed `exclude_terms` filtering from exact span equality to merged byte-interval overlap matching so partial/extended NER spans (e.g. `木` inside `笠木`, `框。` vs `框`, `5905` inside `JIS A 5905`) are excluded cleanly.
+- **R17 (Performance)**: Gated B17 enumeration fallback on prose/list cues or existing multi-entity lines with digit/symbol cell filtering and per-document deduplication (eliminating redundant ONNX calls on large CSVs), added chunk-level `SpanCache` (`compute_l2_chunk_key`) for >16 KB texts, tuned `STRIDE` (`64`), `intra_threads` (`2`), and `worker_count` (`4`).
+- **N4 / U1 / U3**: Propagated `truncated` and `warning` metadata to MCP `gate_scan`, `gate_mask`, and `gate_safe_read` responses and detailed events, and added `session_id` to events for `/v1/events/recent?session=...` filtering.
+- **N7**: `fetch-ort` now checks existing `onnxruntime.dll` / `onnxruntime_providers_shared.dll` SHA-256 hashes and skips downloading/overwriting when already up to date.
+
 ## [0.4.0] - 2026-12-07
 
 ### P0: Core Leakage Prevention & Proxy Continuity

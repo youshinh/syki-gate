@@ -347,3 +347,71 @@ fn test_layer0_extended_schemes_bearer_escaped_quotes_and_drift_collision() {
     let drift_res = mask_with_spans(drift_input, &org_spans, &PlaceholderFormat::default());
     assert_eq!(drift_res.masked_text, "既出 [org_a] と [[ORG_B]]");
 }
+
+#[test]
+fn test_n1_csv_header_not_masked_and_n2_exclude_terms_overlap() {
+    use syki_filter_core::layer1_rules::{detect_layer1_spans, filter_excluded_spans};
+    use syki_filter_core::{EnabledGroups, FilterPreset};
+
+    // N1: "単価,品番" header must NOT match re_fin_labeled on the comma
+    let csv = "単価,品番\n1000,ABC-123\n";
+    let spans = detect_layer1_spans(csv, &[], EnabledGroups::from_preset(FilterPreset::Strict));
+    let merged = merge_spans(csv, spans).unwrap();
+    let masked = mask_with_spans(csv, &merged, &PlaceholderFormat::default());
+    let first_line = masked.masked_text.lines().next().unwrap();
+    assert_eq!(first_line, "単価,品番", "CSV header corrupted: {}", first_line);
+
+    // N2: exclude_terms overlap handles narrower ("木" in "笠木", "5905" in "JIS A 5905")
+    // and wider ("框。" vs "框") NER spans
+    let doc = "建材は笠木と框。およびJIS A 5905を使用。佐藤太郎が担当。";
+    let ki_s = doc.find("木と").unwrap();
+    let kamachi_s = doc.find("框。").unwrap();
+    let jis_s = doc.find("5905").unwrap();
+    let per_s = doc.find("佐藤太郎").unwrap();
+    let raw_spans = vec![
+        DetectedSpan {
+            start: ki_s,
+            end: ki_s + "木".len(),
+            category: Category::Entity,
+            layer: Layer::Layer2,
+            irreversible: false,
+            priority: 0,
+            score: 0.9,
+        },
+        DetectedSpan {
+            start: kamachi_s,
+            end: kamachi_s + "框。".len(),
+            category: Category::Entity,
+            layer: Layer::Layer2,
+            irreversible: false,
+            priority: 0,
+            score: 0.9,
+        },
+        DetectedSpan {
+            start: jis_s,
+            end: jis_s + "5905".len(),
+            category: Category::Id,
+            layer: Layer::Layer2,
+            irreversible: false,
+            priority: 0,
+            score: 0.9,
+        },
+        DetectedSpan {
+            start: per_s,
+            end: per_s + "佐藤太郎".len(),
+            category: Category::Person,
+            layer: Layer::Layer2,
+            irreversible: false,
+            priority: 0,
+            score: 0.99,
+        },
+    ];
+    let terms = vec![
+        "笠木".to_string(),
+        "框".to_string(),
+        "JIS A 5905".to_string(),
+    ];
+    let kept = filter_excluded_spans(doc, raw_spans, &terms, &[]);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(&doc[kept[0].start..kept[0].end], "佐藤太郎");
+}

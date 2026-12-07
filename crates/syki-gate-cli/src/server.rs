@@ -373,6 +373,7 @@ fn emit_event_detailed(
     tokens: &[String],
     span_positions: &[(usize, usize)],
     truncated: bool,
+    session_id: Option<&str>,
     route_model: Option<&str>,
     blocked_reason: Option<&str>,
     local_only_locked: bool,
@@ -392,6 +393,9 @@ fn emit_event_detailed(
     obj.insert("ts".to_string(), json!(ts));
     obj.insert("source".to_string(), json!(source));
     obj.insert("tool".to_string(), json!(tool));
+    if let Some(sid) = session_id {
+        obj.insert("session_id".to_string(), json!(sid));
+    }
     obj.insert("hit_count".to_string(), json!(hit_count));
     obj.insert("categories".to_string(), json!(categories));
     obj.insert("category_counts".to_string(), json!(category_counts));
@@ -555,15 +559,6 @@ fn emit_mode_event(
     let _ = state.events_tx.send(event_val.to_string());
 }
 
-async fn detect_all_spans(
-    state: &AppState,
-    text: &str,
-    enabled: Option<EnabledGroups>,
-) -> Result<Vec<DetectedSpan>, String> {
-    let (spans, _) = detect_all_spans_with_meta(state, text, enabled).await?;
-    Ok(spans)
-}
-
 async fn detect_all_spans_with_meta(
     state: &AppState,
     text: &str,
@@ -636,24 +631,44 @@ async fn detect_all_spans_with_meta(
         // ORT workers can run in parallel and repeated chunks hit SpanCache.
         let l2_spans = if eval_slice.len() > 16_384 {
             let chunks = split_newline_chunks(eval_slice, 8_192);
-            let mut futs = Vec::with_capacity(chunks.len());
+            let mut combined = Vec::new();
+            let mut futs = Vec::new();
             for (c_off, c_str) in chunks {
+                let chunk_key_opt = state.cache.lock().ok().map(|mut c| {
+                    let k = c.compute_l2_chunk_key(c_str);
+                    let hit = c.get(&k);
+                    (k, hit)
+                });
+                if let Some((_, Some(cached_spans))) = chunk_key_opt {
+                    for mut sp in cached_spans {
+                        sp.start += c_off;
+                        sp.end += c_off;
+                        combined.push(sp);
+                    }
+                    continue;
+                }
+                let chunk_key = chunk_key_opt.map(|(k, _)| k);
                 let w = worker.clone();
                 let chunk_owned = c_str.to_string();
                 futs.push(async move {
                     let res = w.extract_spans_with_limit(chunk_owned, None).await?;
-                    Ok::<_, syki_gate_core::GateError>((c_off, res.spans))
+                    Ok::<_, syki_gate_core::GateError>((c_off, chunk_key, res.spans))
                 });
             }
-            let results = futures_util::future::try_join_all(futs)
-                .await
-                .map_err(|e| format!("Layer 2 inference failed: {e}"))?;
-            let mut combined = Vec::new();
-            for (c_off, spans) in results {
-                for mut sp in spans {
-                    sp.start += c_off;
-                    sp.end += c_off;
-                    combined.push(sp);
+            if !futs.is_empty() {
+                let results = futures_util::future::try_join_all(futs)
+                    .await
+                    .map_err(|e| format!("Layer 2 inference failed: {e}"))?;
+                let mut cache_guard = state.cache.lock().ok();
+                for (c_off, chunk_key, spans) in results {
+                    if let (Some(ref mut c), Some(k)) = (cache_guard.as_deref_mut(), chunk_key) {
+                        c.insert(k, spans.clone());
+                    }
+                    for mut sp in spans {
+                        sp.start += c_off;
+                        sp.end += c_off;
+                        combined.push(sp);
+                    }
                 }
             }
             combined
@@ -877,7 +892,7 @@ async fn dispatch_tool(
             let session_mode = state.vaults.lock().await.session_mode(session_id);
             let (enabled, _) =
                 resolve_effective_mode(args.get("preset"), session_mode, state.config.preset);
-            let spans = detect_all_spans(state, text, enabled)
+            let (spans, is_truncated) = detect_all_spans_with_meta(state, text, enabled)
                 .await
                 .map_err(|e| (-32000, e))?;
 
@@ -886,18 +901,45 @@ async fn dispatch_tool(
                 vs.get_or_create_mut(session_id).apply_spans(text, &spans)
             };
 
-            let cats: BTreeSet<String> = spans
-                .iter()
-                .map(|s| s.category.token_prefix().to_string())
-                .collect();
+            let mut cats = BTreeSet::new();
+            let mut cat_counts: BTreeMap<String, usize> = BTreeMap::new();
+            let mut span_positions = Vec::with_capacity(spans.len());
+            for s in &spans {
+                let p = s.category.token_prefix().to_string();
+                cats.insert(p.clone());
+                *cat_counts.entry(p).or_insert(0) += 1;
+                span_positions.push((s.start, s.end.saturating_sub(s.start)));
+            }
             let cat_vec: Vec<String> = cats.into_iter().collect();
-            emit_event(state, "gate_mask", mask_res.hit_count, &cat_vec);
+            emit_event_detailed(
+                state,
+                "gate_mask",
+                mask_res.hit_count,
+                &cat_vec,
+                &cat_counts,
+                &[],
+                &span_positions,
+                is_truncated,
+                Some(session_id),
+                None,
+                None,
+                false,
+            );
 
-            let out = json!({
+            let mut out = json!({
                 "masked_text": mask_res.masked_text,
                 "hit_count": mask_res.hit_count,
                 "categories": cat_vec,
             });
+            if is_truncated {
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("truncated".to_string(), json!(true));
+                    obj.insert(
+                        "warning".to_string(),
+                        json!("NER input truncated at max_ner_chars; trailing text was not scanned by Layer 2"),
+                    );
+                }
+            }
             Ok(json!({
                 "content": [{ "type": "text", "text": out.to_string() }]
             }))
@@ -946,16 +988,34 @@ async fn dispatch_tool(
             let session_mode = state.vaults.lock().await.session_mode(session_id);
             let (enabled, _) =
                 resolve_effective_mode(args.get("preset"), session_mode, state.config.preset);
-            let spans = detect_all_spans(state, text, enabled)
+            let (spans, is_truncated) = detect_all_spans_with_meta(state, text, enabled)
                 .await
                 .map_err(|e| (-32000, e))?;
 
-            let cats: BTreeSet<String> = spans
-                .iter()
-                .map(|s| s.category.token_prefix().to_string())
-                .collect();
+            let mut cats = BTreeSet::new();
+            let mut cat_counts: BTreeMap<String, usize> = BTreeMap::new();
+            let mut span_positions = Vec::with_capacity(spans.len());
+            for s in &spans {
+                let p = s.category.token_prefix().to_string();
+                cats.insert(p.clone());
+                *cat_counts.entry(p).or_insert(0) += 1;
+                span_positions.push((s.start, s.end.saturating_sub(s.start)));
+            }
             let cat_vec: Vec<String> = cats.into_iter().collect();
-            emit_event(state, "gate_scan", spans.len(), &cat_vec);
+            emit_event_detailed(
+                state,
+                "gate_scan",
+                spans.len(),
+                &cat_vec,
+                &cat_counts,
+                &[],
+                &span_positions,
+                is_truncated,
+                Some(session_id),
+                None,
+                None,
+                false,
+            );
 
             let span_meta: Vec<Value> = spans
                 .iter()
@@ -971,11 +1031,20 @@ async fn dispatch_tool(
                 })
                 .collect();
 
-            let out = json!({
+            let mut out = json!({
                 "hit_count": spans.len(),
                 "categories": cat_vec,
                 "spans": span_meta,
             });
+            if is_truncated {
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("truncated".to_string(), json!(true));
+                    obj.insert(
+                        "warning".to_string(),
+                        json!("NER input truncated at max_ner_chars; trailing text was not scanned by Layer 2"),
+                    );
+                }
+            }
             Ok(json!({
                 "content": [{ "type": "text", "text": out.to_string() }]
             }))
@@ -1010,15 +1079,22 @@ async fn dispatch_tool(
                 .map_err(|e| (-32000, format!("Safe read denied/failed: {e}")))?;
 
             let mut total_hits = 0usize;
+            let mut any_truncated = false;
             let mut cats = BTreeSet::new();
+            let mut cat_counts: BTreeMap<String, usize> = BTreeMap::new();
             let mut out_blocks = Vec::with_capacity(extracted.blocks.len());
 
             for block in extracted.blocks {
-                let spans = detect_all_spans(state, &block.content, enabled)
+                let (spans, is_trunc) = detect_all_spans_with_meta(state, &block.content, enabled)
                     .await
                     .map_err(|e| (-32000, e))?;
+                if is_trunc {
+                    any_truncated = true;
+                }
                 for s in &spans {
-                    cats.insert(s.category.token_prefix().to_string());
+                    let p = s.category.token_prefix().to_string();
+                    cats.insert(p.clone());
+                    *cat_counts.entry(p).or_insert(0) += 1;
                 }
                 let masked = {
                     let mut vs = state.vaults.lock().await;
@@ -1035,16 +1111,38 @@ async fn dispatch_tool(
             }
 
             let cat_vec: Vec<String> = cats.into_iter().collect();
-            emit_event(state, "gate_safe_read", total_hits, &cat_vec);
+            emit_event_detailed(
+                state,
+                "gate_safe_read",
+                total_hits,
+                &cat_vec,
+                &cat_counts,
+                &[],
+                &[],
+                any_truncated,
+                Some(session_id),
+                None,
+                None,
+                false,
+            );
 
-            let out = json!({
+            let mut warnings = extracted.warnings;
+            if any_truncated {
+                warnings.push("NER input truncated at max_ner_chars; trailing text was not scanned by Layer 2".to_string());
+            }
+            let mut out = json!({
                 "blocks": out_blocks,
-                "warnings": extracted.warnings,
+                "warnings": warnings,
                 "has_hidden_sheets": extracted.has_hidden_sheets,
                 "has_comments": extracted.has_comments,
                 "total_hits": total_hits,
                 "categories": cat_vec,
             });
+            if any_truncated {
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("truncated".to_string(), json!(true));
+                }
+            }
             Ok(json!({
                 "content": [{ "type": "text", "text": out.to_string() }]
             }))
@@ -1395,6 +1493,7 @@ async fn proxy_anthropic(
         &stats.tokens,
         &stats.span_positions,
         is_truncated,
+        Some(&session_id),
         route_model.as_deref(),
         None,
         false,

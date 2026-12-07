@@ -37,6 +37,14 @@ impl SpanCache {
         *hasher.finalize().as_bytes()
     }
 
+    pub fn compute_l2_chunk_key(&self, chunk: &str) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new_keyed(&self.salt);
+        hasher.update(b"l2chunk\0");
+        hasher.update(&(chunk.len() as u64).to_le_bytes());
+        hasher.update(chunk.as_bytes());
+        *hasher.finalize().as_bytes()
+    }
+
     pub fn get(&mut self, key: &[u8; 32]) -> Option<Vec<DetectedSpan>> {
         let found = self.entries.get(key).cloned();
         if found.is_some() {

@@ -13,7 +13,7 @@ use tokenizers::Tokenizer;
 
 pub const DEFAULT_TAU: f32 = 0.50;
 pub const MAX_SEQ_LEN: usize = 512;
-pub const STRIDE: usize = 128;
+pub const STRIDE: usize = 64;
 
 pub const ID2LABEL: [&str; 9] = [
     "O", "B-ORG", "I-ORG", "B-PER", "I-PER", "B-LOC", "I-LOC", "B-ID", "I-ID",
@@ -41,7 +41,7 @@ impl PiiEngineConfig {
             tokenizer_path: dir.join("tokenizer.json"),
             manifest_path: manifest.is_file().then_some(manifest),
             ort_lib_path,
-            intra_threads: 4,
+            intra_threads: 2,
             inter_threads: 1,
         }
     }
@@ -166,11 +166,32 @@ impl PiiEngine {
 
         // B17: Enumeration fallback — lines with >=4 list separators (、 / , / ，)
         // often drop later foreign/katakana/English names in sequence tagging.
+        // Gate on prose/enum cues or existing Person/Org hits and skip numeric/structured cells
+        // so large CSVs do not trigger thousands of redundant ONNX calls (R17).
+        let mut enum_cache: HashMap<String, Option<Category>> = HashMap::new();
         let mut line_off = 0usize;
         for raw_line in eval_text.split_inclusive('\n') {
             let line = raw_line.trim_end_matches(['\r', '\n']);
             let sep_count = line.matches(['、', ',', '，']).count();
             if sep_count >= 4 && line.chars().count() <= 2000 {
+                let line_end = line_off + line.len();
+                let line_po_hits = out
+                    .iter()
+                    .filter(|sp| {
+                        sp.start >= line_off
+                            && sp.end <= line_end
+                            && matches!(sp.category, Category::Person | Category::Org)
+                    })
+                    .count();
+                let is_enum_candidate = line.contains('、')
+                    || line.contains('，')
+                    || line_po_hits >= 2
+                    || has_enum_cue(line);
+                if !is_enum_candidate {
+                    line_off += raw_line.len();
+                    continue;
+                }
+
                 let mut seg_start = 0usize;
                 let mut segments: Vec<(usize, &str)> = Vec::new();
                 for (idx, ch) in line.char_indices() {
@@ -199,7 +220,8 @@ impl PiiEngine {
                     let rtrim = ltrim.trim_end_matches(|c: char| {
                         c.is_whitespace() || c == '。' || c == '.' || c == '；' || c == ';'
                     });
-                    if rtrim.chars().count() < 2 || rtrim.chars().count() > 40 {
+                    let char_len = rtrim.chars().count();
+                    if !(2..=40).contains(&char_len) || is_non_name_enum_cell(rtrim) {
                         continue;
                     }
                     let abs_s = line_off + rel_s + prefix_skip + lead;
@@ -207,14 +229,35 @@ impl PiiEngine {
                     if out.iter().any(|sp| abs_s < sp.end && sp.start < abs_e) {
                         continue;
                     }
+                    if let Some(cached_cat) = enum_cache.get(rtrim) {
+                        if let Some(cat) = *cached_cat {
+                            if eval_text.is_char_boundary(abs_s)
+                                && eval_text.is_char_boundary(abs_e)
+                                && !out.iter().any(|e| abs_s < e.end && e.start < abs_e)
+                            {
+                                out.push(DetectedSpan {
+                                    start: abs_s,
+                                    end: abs_e,
+                                    category: cat,
+                                    layer: Layer::Layer2,
+                                    irreversible: false,
+                                    priority: 0,
+                                    score: 0.75,
+                                });
+                            }
+                        }
+                        continue;
+                    }
                     const CTX: &str = "出席者: ";
                     let probe = format!("{CTX}{rtrim}");
+                    let mut found_cat: Option<Category> = None;
                     if let Ok(sub_spans) = self.run_ner_raw(&probe) {
                         for mut sp in sub_spans {
                             if sp.start >= CTX.len()
                                 && sp.end <= CTX.len() + rtrim.len()
                                 && matches!(sp.category, Category::Person | Category::Org)
                             {
+                                found_cat = Some(sp.category);
                                 sp.start = abs_s + (sp.start - CTX.len());
                                 sp.end = abs_s + (sp.end - CTX.len());
                                 if eval_text.is_char_boundary(sp.start)
@@ -226,6 +269,7 @@ impl PiiEngine {
                             }
                         }
                     }
+                    enum_cache.insert(rtrim.to_string(), found_cat);
                 }
             }
             line_off += raw_line.len();
@@ -554,6 +598,27 @@ fn softmax_slice(logits: &[f32]) -> Vec<f32> {
         exps[0] = 1.0;
     }
     exps
+}
+
+fn has_enum_cue(line: &str) -> bool {
+    const CUES: &[&str] = &[
+        "出席", "参加", "メンバー", "担当", "氏名", "名前", "宛先", "関係", "名簿", "一覧",
+        "members", "attendees", "names", "participants", "team", "staff",
+    ];
+    let lower = line.to_ascii_lowercase();
+    CUES.iter().any(|c| lower.contains(c))
+}
+
+fn is_non_name_enum_cell(cell: &str) -> bool {
+    cell.chars().any(|c| {
+        c.is_ascii_digit()
+            || ('０'..='９').contains(&c)
+            || matches!(
+                c,
+                '@' | '/' | '\\' | '=' | '{' | '}' | '[' | ']' | '"' | '\'' | '<' | '>' | '|'
+                    | '\t' | '#' | '$' | '%' | '*' | '+' | '?'
+            )
+    })
 }
 
 pub fn repair_bio_sequence(tags: &[String]) -> Vec<String> {

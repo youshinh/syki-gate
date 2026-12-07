@@ -156,7 +156,7 @@ fn re_fin_labeled() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?:単価|金額|原価|見積額|小計|合計|税込|税抜|price|unit_price|amount|cost|fee|total)(?:["'])?(?:\s*[:=：]\s*|\s*)([0-9０-９,，]+(?:\.[0-9０-９]+)?)"#,
+            r#"(?i)(?:単価|金額|原価|見積額|小計|合計|税込|税抜|price|unit_price|amount|cost|fee|total)(?:["'])?(?:\s*[:=：]\s*|\s*)([0-9０-９]+(?:[,，][0-9０-９]+)*(?:\.[0-9０-９]+)?)"#,
         )
         .unwrap()
     })
@@ -957,29 +957,68 @@ impl CompiledPatternRules {
     }
 }
 
+fn merge_intervals(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_unstable();
+    let mut merged = Vec::with_capacity(ranges.len());
+    merged.push(ranges[0]);
+    for (s, e) in ranges.into_iter().skip(1) {
+        let last = merged.last_mut().unwrap();
+        if s <= last.1 {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    merged
+}
+
+fn interval_overlaps(merged: &[(usize, usize)], start: usize, end: usize) -> bool {
+    if merged.is_empty() || start >= end {
+        return false;
+    }
+    let idx = merged.partition_point(|&(s, _)| s < end);
+    idx > 0 && merged[idx - 1].1 > start
+}
+
 pub fn filter_excluded_spans(
     text: &str,
     spans: Vec<DetectedSpan>,
     exclude_terms: &[String],
     exclude_regexes: &[Regex],
 ) -> Vec<DetectedSpan> {
-    if exclude_terms.is_empty() && exclude_regexes.is_empty() {
+    if (exclude_terms.is_empty() && exclude_regexes.is_empty()) || spans.is_empty() {
         return spans;
     }
+
+    let mut excl_ranges: Vec<(usize, usize)> = Vec::new();
+    for term in exclude_terms {
+        if term.is_empty() {
+            continue;
+        }
+        for (idx, _) in text.match_indices(term.as_str()) {
+            excl_ranges.push((idx, idx + term.len()));
+        }
+    }
+    let merged_excl = merge_intervals(excl_ranges);
+
     spans
         .into_iter()
         .filter(|sp| {
             if sp.layer == Layer::Layer0 {
                 return true;
             }
-            let Some(slice) = text.get(sp.start..sp.end) else {
-                return true;
-            };
-            if exclude_terms.iter().any(|t| !t.is_empty() && t == slice) {
+            if interval_overlaps(&merged_excl, sp.start, sp.end) {
                 return false;
             }
-            if exclude_regexes.iter().any(|re| re.is_match(slice)) {
-                return false;
+            if !exclude_regexes.is_empty() {
+                if let Some(slice) = text.get(sp.start..sp.end) {
+                    if exclude_regexes.iter().any(|re| re.is_match(slice)) {
+                        return false;
+                    }
+                }
             }
             true
         })

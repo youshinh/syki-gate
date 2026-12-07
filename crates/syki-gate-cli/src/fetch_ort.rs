@@ -48,6 +48,13 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+fn file_matches_sha256(path: &Path, expected: &str) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    sha256_hex(&bytes).eq_ignore_ascii_case(expected)
+}
+
 pub fn expected_dll_sha256(fname: &str) -> Option<&'static str> {
     if fname.eq_ignore_ascii_case("onnxruntime.dll") {
         Some(EXPECTED_ORT_DLL_SHA256)
@@ -72,6 +79,18 @@ pub fn run_fetch_ort(dest_dir: Option<PathBuf>) -> Result<PathBuf, String> {
 
     fs::create_dir_all(&target_dir)
         .map_err(|e| format!("create_dir_all {}: {e}", target_dir.display()))?;
+
+    let main_dest = target_dir.join("onnxruntime.dll");
+    let prov_dest = target_dir.join("onnxruntime_providers_shared.dll");
+    if file_matches_sha256(&main_dest, EXPECTED_ORT_DLL_SHA256)
+        && file_matches_sha256(&prov_dest, EXPECTED_ORT_PROVIDERS_DLL_SHA256)
+    {
+        eprintln!(
+            "[fetch-ort] Existing DLLs in {} already match expected SHA-256; skipping download.",
+            target_dir.display()
+        );
+        return Ok(main_dest);
+    }
 
     eprintln!("[fetch-ort] Downloading {ORT_NUGET_URL} ...");
     let (zip_bytes, is_nuget) = match download_bytes(ORT_NUGET_URL) {
@@ -131,6 +150,16 @@ pub fn run_fetch_ort(dest_dir: Option<PathBuf>) -> Result<PathBuf, String> {
         }
 
         let dest = target_dir.join(&fname);
+        if file_matches_sha256(&dest, expected_sha) {
+            eprintln!(
+                "[fetch-ort] Existing {} already matches expected SHA-256; skipping replace.",
+                dest.display()
+            );
+            if fname.eq_ignore_ascii_case("onnxruntime.dll") {
+                main_dll_path = Some(dest);
+            }
+            continue;
+        }
         let tmp = target_dir.join(format!(".{fname}.tmp"));
         {
             let mut f = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;

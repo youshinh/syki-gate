@@ -278,7 +278,7 @@ fn default_allowed_upstream_hosts() -> Vec<String> {
 }
 
 fn default_worker_count() -> usize {
-    2
+    4
 }
 
 impl Default for SykiGateConfig {
