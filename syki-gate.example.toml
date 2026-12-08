@@ -16,8 +16,12 @@ vault_max_sessions = 256
 vault_idle_ttl_secs = 1800
 cache_capacity = 1024
 worker_queue_capacity = 64
+# worker_count = 4 # Increase for throughput or lower to 2 to halve ORT memory (~500 MB)
 max_text_bytes = 10485760
 max_xlsx_bytes = 20971520
+
+# exclude_terms = ["オーク", "メープル", "巾木", "笠木"]
+# exclude_patterns = ["FL\\d+-[A-Z]+-[A-Z]+"]
 
 [[custom_dictionary]]
 term = "株式会社サンプル"
@@ -25,7 +29,7 @@ category = "org"
 
 [routing]
 enabled = false
-block_on_layer0_secret = true
+on_layer0_secret = "redact" # or "block" (replaces legacy block_on_layer0_secret)
 offload_target = "same_wire" # or "local_openai"
 # lightweight_model = "claude-haiku-4-5-20251001"
 # offload_no_tools_max_tokens = 1024

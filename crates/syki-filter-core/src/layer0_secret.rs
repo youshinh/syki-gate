@@ -238,7 +238,7 @@ fn detect_oracle_userpass_spans(text: &str, out: &mut Vec<DetectedSpan>) {
                 layer: Layer::Layer0,
                 irreversible: true,
                 priority: 95,
-                score: 1.0,
+                custom_category: None, score: 1.0,
             });
         }
     }
@@ -253,7 +253,7 @@ fn detect_service_token_spans(text: &str, out: &mut Vec<DetectedSpan>) {
             layer: Layer::Layer0,
             irreversible: true,
             priority: 95,
-            score: 1.0,
+            custom_category: None, score: 1.0,
         });
     }
 }
@@ -276,7 +276,7 @@ fn detect_url_secret_spans(text: &str, out: &mut Vec<DetectedSpan>) {
                     layer: Layer::Layer0,
                     irreversible: true,
                     priority: 100,
-                    score: 1.0,
+                    custom_category: None, score: 1.0,
                 });
             }
         }
@@ -298,7 +298,7 @@ fn detect_url_secret_spans(text: &str, out: &mut Vec<DetectedSpan>) {
                             layer: Layer::Layer0,
                             irreversible: true,
                             priority: 100,
-                            score: 1.0,
+                            custom_category: None, score: 1.0,
                         });
                     }
                 }
@@ -338,7 +338,7 @@ fn detect_kv_secret_spans(text: &str, out: &mut Vec<DetectedSpan>) {
                 layer: Layer::Layer0,
                 irreversible: true,
                 priority: 90,
-                score: 1.0,
+                custom_category: None, score: 1.0,
             });
         }
     }

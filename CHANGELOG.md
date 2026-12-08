@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.2] - 2026-12-08
+
+### Fixes & Improvements (from v0.4.1 Re-Evaluation Feedback)
+- **Exclude Containment (P0)**: Changed `filter_excluded_spans` so a detected span is excluded **only** when its edge-trimmed range (ignoring leading/trailing whitespace and punctuation) is completely contained within an `exclude_terms` or `exclude_patterns` occurrence. Entities containing an excluded term (e.g. `オーク建材株式会社`, `メープル 花子`, `巾木 健太`, `東京都江東区笠木町1-2-3`, `FL12-OAK-NA商事株式会社`) are now preserved and masked in full, while sub-spans/edge-punctuated spans (`木` in `笠木`, `縁` in `廻り縁`, `5905` in `JIS A 5905`, `框。`, `オーク`) remain excluded.
+- **D4 Custom Category Names**: Propagated `custom_category` from `[[custom_patterns]]` through `DetectedSpan`, `PlaceholderFormat`, `SessionVault`, `EphemeralOverlay`, proxy stats, and MCP responses/events so custom categories (e.g. `"tech"`, `"drawing"`) produce dedicated placeholders (`[[TECH_A]]`, `[[DRAWING_A]]`) and preserve the configured category name instead of falling back to `"custom"`.
+- **M3 (Full-Width & IDN Email)**: Extended `re_email` to detect full-width email addresses (`ｔａｎａｋａ＠ｅｘａｍｐｌｅ．ｃｏ．ｊｐ`) and internationalized domain names (`user@例え.jp`) without absorbing trailing Japanese particles.
+- **M1 (Multi-Instance Token Isolation)**: Added `--token-path` (and `SYKI_TOKEN_PATH` env var) to `syki-gate serve` (and `SYKI_TOKEN_PATH` fallback to `mcp`) so concurrent `serve` instances no longer overwrite each other's `session.token`.
+- **U4 / U5 (Release Packaging)**: Bundled `plugins/syki-gate-mod` into the Windows release archive in `.github/workflows/release.yml`, and documented `worker_count` / `exclude_terms` / `on_layer0_secret` in `syki-gate.example.toml`.
+
 ## [0.4.1] - 2026-12-07
 
 ### Fixes & Performance (from v0.4.0 Re-Evaluation Feedback)

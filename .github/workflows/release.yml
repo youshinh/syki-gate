@@ -42,9 +42,11 @@ jobs:
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
           $stage = "dist/syki-gate-$tag-windows-x64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage/plugins" | Out-Null
           Copy-Item "target/release/syki-gate.exe" "$stage/syki-gate.exe"
           Copy-Item "syki-gate.example.toml" "$stage/syki-gate.example.toml"
           Copy-Item "README.md" "$stage/README.md"
+          Copy-Item -Recurse "plugins/syki-gate-mod" "$stage/plugins/syki-gate-mod"
 
           $zipPath = "dist/syki-gate-$tag-windows-x64.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force

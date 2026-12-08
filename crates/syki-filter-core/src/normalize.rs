@@ -97,6 +97,7 @@ mod tests {
             irreversible: false,
             priority: 0,
             score: 0.99,
+            custom_category: None,
         };
         let mapped = norm.map_span(sp).unwrap();
         assert_eq!(&orig[mapped.start..mapped.end], "佐藤花子");

@@ -43,12 +43,16 @@ impl PlaceholderFormat {
     }
 
     pub fn format_token(&self, cat: Category, zero_based_index: usize) -> String {
+        self.format_token_prefix(cat.token_prefix(), zero_based_index)
+    }
+
+    pub fn format_token_prefix(&self, prefix: &str, zero_based_index: usize) -> String {
         let idx_str = match self.numbering {
             NumberingStyle::Alpha => index_to_alpha(zero_based_index),
             NumberingStyle::ZeroPad2 => format!("{:02}", zero_based_index + 1),
         };
         self.template
-            .replace("{cat}", cat.token_prefix())
+            .replace("{cat}", prefix)
             .replace("{idx}", &idx_str)
     }
 }
@@ -71,6 +75,8 @@ pub struct TokenMapping {
     pub token: String,
     pub original: String,
     pub category: Category,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_category: Option<String>,
     pub count: usize,
 }
 
@@ -140,8 +146,8 @@ pub fn mask_with_spans(
         };
     }
 
-    let mut category_counters: HashMap<Category, usize> = HashMap::new();
-    let mut token_by_key: HashMap<(Category, String), String> = HashMap::new();
+    let mut category_counters: HashMap<String, usize> = HashMap::new();
+    let mut token_by_key: HashMap<(String, String), String> = HashMap::new();
     let mut used_tokens: HashSet<String> = HashSet::new();
     let mut mappings: Vec<TokenMapping> = Vec::new();
     let mut token_to_mapping_idx: HashMap<String, usize> = HashMap::new();
@@ -153,13 +159,15 @@ pub fn mask_with_spans(
             continue;
         }
         let orig = &text[span.start..span.end];
-        let key = (span.category, orig.to_string());
+        let prefix = span.token_prefix();
+        let cat_key = span.event_category_name();
+        let key = (cat_key.clone(), orig.to_string());
         let token = if let Some(existing) = token_by_key.get(&key) {
             existing.clone()
         } else {
-            let mut count = *category_counters.get(&span.category).unwrap_or(&0);
+            let mut count = *category_counters.get(&prefix).unwrap_or(&0);
             let candidate = loop {
-                let cand = format.format_token(span.category, count);
+                let cand = format.format_token_prefix(&prefix, count);
                 count += 1;
                 if !used_tokens.contains(&cand)
                     && !collides_with_input(text, &cand, format.drift_tolerant)
@@ -167,7 +175,7 @@ pub fn mask_with_spans(
                     break cand;
                 }
             };
-            category_counters.insert(span.category, count);
+            category_counters.insert(prefix, count);
             used_tokens.insert(candidate.clone());
             token_by_key.insert(key, candidate.clone());
             let idx = mappings.len();
@@ -175,6 +183,7 @@ pub fn mask_with_spans(
                 token: candidate.clone(),
                 original: orig.to_string(),
                 category: span.category,
+                custom_category: span.custom_category.clone(),
                 count: 0,
             });
             token_to_mapping_idx.insert(candidate.clone(), idx);
@@ -211,7 +220,7 @@ fn find_unmatched_placeholders(text: &str) -> Vec<String> {
     use std::sync::OnceLock;
     static PH_RE: OnceLock<Regex> = OnceLock::new();
     let re = PH_RE.get_or_init(|| {
-        Regex::new(r"\[\[\s*[A-Za-z]+_[A-Za-z0-9]+\s*\]\]|__SYKI_[A-Za-z]+_[A-Za-z0-9]+__")
+        Regex::new(r"\[\[\s*[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9]+\s*\]\]|__SYKI_[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9]+__")
             .unwrap()
     });
     let mut out = Vec::new();

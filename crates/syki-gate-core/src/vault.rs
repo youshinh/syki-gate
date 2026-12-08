@@ -42,13 +42,13 @@ impl SessionMode {
 /// Secrets are stored wrapped in `Zeroizing<String>` so they are wiped on drop/eviction.
 pub struct SessionVault {
     format: PlaceholderFormat,
-    category_counters: HashMap<Category, usize>,
-    /// (Category, blake3(original)) -> token
-    orig_to_token: HashMap<(Category, [u8; 32]), String>,
-    /// B16 (R7): (Category, blake3(normalized_variant)) -> token
-    norm_to_token: HashMap<(Category, [u8; 32]), String>,
-    /// token -> (Category, original)
-    token_to_orig: HashMap<String, (Category, Zeroizing<String>)>,
+    category_counters: HashMap<String, usize>,
+    /// (category_key, blake3(original)) -> token
+    orig_to_token: HashMap<(String, [u8; 32]), String>,
+    /// B16 (R7): (category_key, blake3(normalized_variant)) -> token
+    norm_to_token: HashMap<(String, [u8; 32]), String>,
+    /// token -> (Category, custom_category, original)
+    token_to_orig: HashMap<String, (Category, Option<String>, Zeroizing<String>)>,
     used_tokens: HashSet<String>,
     last_access: Instant,
     /// One-way ratchet: once a session sends unmasked plaintext to a local LLM,
@@ -125,7 +125,8 @@ impl SessionVault {
 
         let mut resolved_spans: Vec<(usize, usize, String)> =
             Vec::with_capacity(merged_spans.len());
-        let mut counts: HashMap<String, (Category, Zeroizing<String>, usize)> = HashMap::new();
+        let mut counts: HashMap<String, (Category, Option<String>, Zeroizing<String>, usize)> =
+            HashMap::new();
         let mut ordered_tokens: Vec<String> = Vec::new();
         let mut covered: Vec<(usize, usize)> = Vec::with_capacity(merged_spans.len() + 8);
 
@@ -137,10 +138,12 @@ impl SessionVault {
             }
             let orig_slice = &text[span.start..span.end];
             let orig_hash = *blake3::hash(orig_slice.as_bytes()).as_bytes();
-            let key = (span.category, orig_hash);
+            let prefix = span.token_prefix();
+            let cat_key = span.event_category_name();
+            let key = (cat_key.clone(), orig_hash);
             let norm_str = normalize_variant_key(span.category, orig_slice);
             let norm_key = (!norm_str.is_empty())
-                .then(|| (span.category, *blake3::hash(norm_str.as_bytes()).as_bytes()));
+                .then(|| (cat_key, *blake3::hash(norm_str.as_bytes()).as_bytes()));
             let orig_zero = Zeroizing::new(orig_slice.to_string());
             let token = if let Some(existing) = self.orig_to_token.get(&key) {
                 existing.clone()
@@ -148,30 +151,35 @@ impl SessionVault {
                 self.orig_to_token.insert(key, existing.clone());
                 existing.clone()
             } else {
-                let mut counter = *self.category_counters.get(&span.category).unwrap_or(&0);
+                let mut counter = *self.category_counters.get(&prefix).unwrap_or(&0);
                 let cand = loop {
-                    let c = self.format.format_token(span.category, counter);
+                    let c = self.format.format_token_prefix(&prefix, counter);
                     counter += 1;
                     if !self.used_tokens.contains(&c) && !text.contains(&c) {
                         break c;
                     }
                 };
-                self.category_counters.insert(span.category, counter);
+                self.category_counters.insert(prefix, counter);
                 self.used_tokens.insert(cand.clone());
                 self.orig_to_token.insert(key, cand.clone());
                 if let Some(nk) = norm_key {
                     self.norm_to_token.entry(nk).or_insert_with(|| cand.clone());
                 }
-                self.token_to_orig
-                    .insert(cand.clone(), (span.category, orig_zero.clone()));
+                self.token_to_orig.insert(
+                    cand.clone(),
+                    (span.category, span.custom_category.clone(), orig_zero.clone()),
+                );
                 cand
             };
 
             if let Some(entry) = counts.get_mut(&token) {
-                entry.2 += 1;
+                entry.3 += 1;
             } else {
                 ordered_tokens.push(token.clone());
-                counts.insert(token.clone(), (span.category, orig_zero, 1));
+                counts.insert(
+                    token.clone(),
+                    (span.category, span.custom_category.clone(), orig_zero, 1),
+                );
             }
             resolved_spans.push((span.start, span.end, token));
         }
@@ -191,11 +199,13 @@ impl SessionVault {
                 }
             }
 
-            let mut entries: Vec<(String, Category, String)> = self
+            let mut entries: Vec<(String, Category, Option<String>, String)> = self
                 .token_to_orig
                 .iter()
-                .filter(|(_, (_, orig))| orig.chars().count() >= 2)
-                .map(|(tok, (cat, orig))| ((**orig).clone(), *cat, tok.clone()))
+                .filter(|(_, (_, _, orig))| orig.chars().count() >= 2)
+                .map(|(tok, (cat, custom, orig))| {
+                    ((**orig).clone(), *cat, custom.clone(), tok.clone())
+                })
                 .collect();
             // Longer originals first so e.g. "株式会社アルファ" matches before "アルファ"
             entries.sort_by(|a, b| {
@@ -204,7 +214,7 @@ impl SessionVault {
                     .then_with(|| a.2.cmp(&b.2))
             });
 
-            for (orig, cat, tok) in entries {
+            for (orig, cat, custom, tok) in entries {
                 let is_ascii_word = orig.is_ascii()
                     && orig.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
                 let mut pos = 0;
@@ -224,10 +234,13 @@ impl SessionVault {
                     }
                     covered.push((s, e));
                     if let Some(entry) = counts.get_mut(&tok) {
-                        entry.2 += 1;
+                        entry.3 += 1;
                     } else {
                         ordered_tokens.push(tok.clone());
-                        counts.insert(tok.clone(), (cat, Zeroizing::new(orig.clone()), 1));
+                        counts.insert(
+                            tok.clone(),
+                            (cat, custom.clone(), Zeroizing::new(orig.clone()), 1),
+                        );
                     }
                     resolved_spans.push((s, e, tok.clone()));
                 }
@@ -251,12 +264,15 @@ impl SessionVault {
         let mappings = ordered_tokens
             .into_iter()
             .filter_map(|tok| {
-                counts.remove(&tok).map(|(category, orig, count)| TokenMapping {
-                    token: tok,
-                    original: (*orig).clone(),
-                    category,
-                    count,
-                })
+                counts
+                    .remove(&tok)
+                    .map(|(category, custom_category, orig, count)| TokenMapping {
+                        token: tok,
+                        original: (*orig).clone(),
+                        category,
+                        custom_category,
+                        count,
+                    })
             })
             .collect();
 
@@ -284,10 +300,11 @@ impl SessionVault {
         let mappings: Vec<TokenMapping> = self
             .token_to_orig
             .iter()
-            .map(|(tok, (cat, orig))| TokenMapping {
+            .map(|(tok, (cat, custom, orig))| TokenMapping {
                 token: tok.clone(),
                 original: (**orig).clone(),
                 category: *cat,
+                custom_category: custom.clone(),
                 count: 1,
             })
             .collect();
@@ -308,7 +325,7 @@ impl SessionVault {
         let mappings: Vec<TokenMapping> = self
             .token_to_orig
             .iter()
-            .map(|(tok, (cat, orig))| {
+            .map(|(tok, (cat, custom, orig))| {
                 let escaped = serde_json::to_string(&**orig).unwrap_or_else(|_| "\"\"".to_string());
                 let inner = if escaped.len() >= 2 {
                     escaped[1..escaped.len() - 1].to_string()
@@ -319,6 +336,7 @@ impl SessionVault {
                     token: tok.clone(),
                     original: inner,
                     category: *cat,
+                    custom_category: custom.clone(),
                     count: 1,
                 }
             })
@@ -328,9 +346,27 @@ impl SessionVault {
 
     /// Check whether a token exists in this session vault (used for non-polluting `count_tokens`).
     pub fn lookup_token(&mut self, category: Category, original: &str) -> Option<String> {
+        self.lookup_token_with_custom(category, None, original)
+    }
+
+    pub fn lookup_token_with_custom(
+        &mut self,
+        category: Category,
+        custom_category: Option<&str>,
+        original: &str,
+    ) -> Option<String> {
         self.touch();
         let hash = *blake3::hash(original.as_bytes()).as_bytes();
-        self.orig_to_token.get(&(category, hash)).cloned()
+        let key = if category == Category::Custom {
+            custom_category
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| category.token_prefix())
+                .to_string()
+        } else {
+            category.token_prefix().to_string()
+        };
+        self.orig_to_token.get(&(key, hash)).cloned()
     }
 
     /// Check whether a candidate placeholder token is already used in this session vault.

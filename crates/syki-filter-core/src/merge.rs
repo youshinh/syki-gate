@@ -62,6 +62,7 @@ pub fn merge_spans(text: &str, spans: Vec<DetectedSpan>) -> Result<Vec<DetectedS
             let irrev = prev.irreversible || cur.irreversible;
             if cur_wins {
                 prev.category = cur.category;
+                prev.custom_category = cur.custom_category;
                 prev.layer = cur.layer;
                 prev.priority = cur.priority;
                 prev.score = cur.score;

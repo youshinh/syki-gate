@@ -242,7 +242,7 @@ impl PiiEngine {
                                     layer: Layer::Layer2,
                                     irreversible: false,
                                     priority: 0,
-                                    score: 0.75,
+                                    custom_category: None, score: 0.75,
                                 });
                             }
                         }
@@ -474,7 +474,7 @@ impl PiiEngine {
                 layer: Layer::Layer2,
                 irreversible: false,
                 priority: 0,
-                score: (sp.min_score * 10000.0).round() / 10000.0,
+                custom_category: None, score: (sp.min_score * 10000.0).round() / 10000.0,
             });
         }
 

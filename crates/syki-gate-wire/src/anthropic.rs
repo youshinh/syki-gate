@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::io::Read;
 use syki_filter_core::placeholder::{PlaceholderFormat, IRREVERSIBLE_MASK};
-use syki_filter_core::{Category, DetectedSpan, Layer};
+use syki_filter_core::{DetectedSpan, Layer};
 use syki_gate_core::ir::{GateAction, RouteTarget};
 use syki_gate_core::vault::SessionVault;
 use thiserror::Error;
@@ -60,8 +60,8 @@ pub struct PatchStats {
 
 struct EphemeralOverlay {
     format: PlaceholderFormat,
-    counters: HashMap<Category, usize>,
-    ephemeral_map: HashMap<(Category, [u8; 32]), String>,
+    counters: HashMap<String, usize>,
+    ephemeral_map: HashMap<(String, [u8; 32]), String>,
     used: HashSet<String>,
 }
 
@@ -92,18 +92,24 @@ impl EphemeralOverlay {
                 continue;
             }
             let orig = &text[sp.start..sp.end];
-            if let Some(existing) = vault.lookup_token(sp.category, orig) {
+            if let Some(existing) = vault.lookup_token_with_custom(
+                sp.category,
+                sp.custom_category.as_deref(),
+                orig,
+            ) {
                 replacements.push(existing);
                 continue;
             }
             let hash = *blake3::hash(orig.as_bytes()).as_bytes();
-            let key = (sp.category, hash);
+            let prefix = sp.token_prefix();
+            let cat_key = sp.event_category_name();
+            let key = (cat_key, hash);
             let tok = if let Some(ep) = self.ephemeral_map.get(&key) {
                 ep.clone()
             } else {
-                let mut c = *self.counters.get(&sp.category).unwrap_or(&0);
+                let mut c = *self.counters.get(&prefix).unwrap_or(&0);
                 let cand = loop {
-                    let candidate = self.format.format_token(sp.category, c);
+                    let candidate = self.format.format_token_prefix(&prefix, c);
                     c += 1;
                     if !vault.is_token_used(&candidate)
                         && !self.used.contains(&candidate)
@@ -112,7 +118,7 @@ impl EphemeralOverlay {
                         break candidate;
                     }
                 };
-                self.counters.insert(sp.category, c);
+                self.counters.insert(prefix, c);
                 self.used.insert(cand.clone());
                 self.ephemeral_map.insert(key, cand.clone());
                 cand
@@ -261,7 +267,7 @@ where
         if sp.layer == Layer::Layer0 || sp.irreversible {
             stats.has_layer0_secret = true;
         }
-        let prefix = sp.category.token_prefix().to_string();
+        let prefix = sp.event_category_name();
         stats.categories.insert(prefix);
         if stats.span_positions.len() < 64 {
             stats.span_positions.push((sp.start, sp.end.saturating_sub(sp.start)));
@@ -272,7 +278,16 @@ where
             let res = vault.apply_spans(s, &spans);
             stats.hit_count += res.hit_count;
             for m in res.mappings {
-                let pfx = m.category.token_prefix().to_string();
+                let pfx = if m.category == syki_filter_core::Category::Custom {
+                    m.custom_category
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty())
+                        .unwrap_or_else(|| m.category.token_prefix())
+                        .to_string()
+                } else {
+                    m.category.token_prefix().to_string()
+                };
                 stats.categories.insert(pfx.clone());
                 *stats.category_counts.entry(pfx).or_insert(0) += m.count;
                 if stats.tokens.len() < 64 && !stats.tokens.contains(&m.token) {
@@ -283,7 +298,7 @@ where
         }
         MaskMode::EphemeralReadOnly => {
             for sp in &spans {
-                let pfx = sp.category.token_prefix().to_string();
+                let pfx = sp.event_category_name();
                 *stats.category_counts.entry(pfx).or_insert(0) += 1;
             }
             let (masked, hits) = overlay.apply_spans_ephemeral(s, &spans, vault);

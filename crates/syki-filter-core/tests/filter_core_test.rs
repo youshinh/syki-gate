@@ -123,7 +123,7 @@ fn test_merge_layer_priority_and_char_boundary_fail_closed() {
             start: text.find("u:pw").unwrap(),
             end: text.find("u:pw").unwrap() + "u:pw".len(),
             category: Category::Key,
-            layer: Layer::Layer0,
+            custom_category: None, layer: Layer::Layer0,
             irreversible: true,
             priority: 100,
             score: 1.0,
@@ -132,7 +132,7 @@ fn test_merge_layer_priority_and_char_boundary_fail_closed() {
             start: text.find("山田").unwrap(),
             end: text.find("山田").unwrap() + "山田".len(),
             category: Category::Person,
-            layer: Layer::Layer1,
+            custom_category: None, layer: Layer::Layer1,
             irreversible: false,
             priority: 2,
             score: 1.0,
@@ -141,7 +141,7 @@ fn test_merge_layer_priority_and_char_boundary_fail_closed() {
             start: text.find("株式会社山田商事").unwrap(),
             end: text.find("株式会社山田商事").unwrap() + "株式会社山田商事".len(),
             category: Category::Org,
-            layer: Layer::Layer2,
+            custom_category: None, layer: Layer::Layer2,
             irreversible: false,
             priority: 0,
             score: 0.9,
@@ -162,7 +162,7 @@ fn test_merge_layer_priority_and_char_boundary_fail_closed() {
         start: 1, // inside 'あ' (3 bytes)
         end: 3,
         category: Category::Person,
-        layer: Layer::Layer2,
+        custom_category: None, layer: Layer::Layer2,
         irreversible: false,
         priority: 0,
         score: 0.9,
@@ -185,7 +185,7 @@ fn test_placeholder_rollover_collision_proxy_and_unmask() {
         start: s,
         end: s + "株式会社テスト".len(),
         category: Category::Org,
-        layer: Layer::Layer2,
+        custom_category: None, layer: Layer::Layer2,
         irreversible: false,
         priority: 0,
         score: 0.95,
@@ -206,7 +206,7 @@ fn test_placeholder_rollover_collision_proxy_and_unmask() {
         start: ds,
         end: ds + "秘密値 $1 $& $$".len(),
         category: Category::Project,
-        layer: Layer::Layer1,
+        custom_category: None, layer: Layer::Layer1,
         irreversible: false,
         priority: 2,
         score: 1.0,
@@ -243,7 +243,7 @@ fn test_layer2_helpers_bio_honorifics_and_utf16() {
             start: bs,
             end: be,
             category: Category::Person,
-            layer: Layer::Layer2,
+            custom_category: None, layer: Layer::Layer2,
             irreversible: false,
             priority: 0,
             score: 0.99,
@@ -344,7 +344,7 @@ fn test_layer0_extended_schemes_bearer_escaped_quotes_and_drift_collision() {
         start: org_s,
         end: org_s + "株式会社テスト".len(),
         category: Category::Org,
-        layer: Layer::Layer2,
+        custom_category: None, layer: Layer::Layer2,
         irreversible: false,
         priority: 0,
         score: 0.95,
@@ -378,7 +378,7 @@ fn test_n1_csv_header_not_masked_and_n2_exclude_terms_overlap() {
             start: ki_s,
             end: ki_s + "木".len(),
             category: Category::Entity,
-            layer: Layer::Layer2,
+            custom_category: None, layer: Layer::Layer2,
             irreversible: false,
             priority: 0,
             score: 0.9,
@@ -387,7 +387,7 @@ fn test_n1_csv_header_not_masked_and_n2_exclude_terms_overlap() {
             start: kamachi_s,
             end: kamachi_s + "框。".len(),
             category: Category::Entity,
-            layer: Layer::Layer2,
+            custom_category: None, layer: Layer::Layer2,
             irreversible: false,
             priority: 0,
             score: 0.9,
@@ -396,7 +396,7 @@ fn test_n1_csv_header_not_masked_and_n2_exclude_terms_overlap() {
             start: jis_s,
             end: jis_s + "5905".len(),
             category: Category::Id,
-            layer: Layer::Layer2,
+            custom_category: None, layer: Layer::Layer2,
             irreversible: false,
             priority: 0,
             score: 0.9,
@@ -405,7 +405,7 @@ fn test_n1_csv_header_not_masked_and_n2_exclude_terms_overlap() {
             start: per_s,
             end: per_s + "佐藤太郎".len(),
             category: Category::Person,
-            layer: Layer::Layer2,
+            custom_category: None, layer: Layer::Layer2,
             irreversible: false,
             priority: 0,
             score: 0.99,
@@ -419,4 +419,116 @@ fn test_n1_csv_header_not_masked_and_n2_exclude_terms_overlap() {
     let kept = filter_excluded_spans(doc, raw_spans, &terms, &[]);
     assert_eq!(kept.len(), 1);
     assert_eq!(&doc[kept[0].start..kept[0].end], "佐藤太郎");
+}
+
+#[test]
+fn test_v042_exclude_containment_prevents_entity_leak() {
+    use syki_filter_core::layer1_rules::{compile_regex_list, filter_excluded_spans};
+
+    let doc = "オーク建材株式会社、メープル 花子、巾木 健太、東京都江東区笠木町1-2-3、FL12-OAK-NA商事株式会社、笠木と廻り縁とJIS A 5905と框。とオーク。";
+    let targets = [
+        ("オーク建材株式会社", Category::Org, Layer::Layer2),
+        ("メープル 花子", Category::Person, Layer::Layer2),
+        ("巾木 健太", Category::Person, Layer::Layer2),
+        ("東京都江東区笠木町1-2-3", Category::Address, Layer::Layer1),
+        ("FL12-OAK-NA商事株式会社", Category::Org, Layer::Layer2),
+    ];
+    let mut raw_spans: Vec<DetectedSpan> = targets
+        .iter()
+        .map(|(s, cat, layer)| {
+            let st = doc.find(s).unwrap();
+            DetectedSpan {
+                start: st,
+                end: st + s.len(),
+                category: *cat,
+                custom_category: None,
+                layer: *layer,
+                irreversible: false,
+                priority: 0,
+                score: 0.95,
+            }
+        })
+        .collect();
+
+    // Sub-spans / edge-punctuated spans inside exclude terms/patterns must be dropped
+    let ki_s = doc.find("木と廻").unwrap();
+    let fuchi_s = doc.find("縁とJIS").unwrap();
+    let jis_s = doc.find("5905").unwrap();
+    let kamachi_s = doc.find("框。").unwrap();
+    let oak_s = doc.rfind("オーク").unwrap();
+    for (st, len, cat) in [
+        (ki_s, "木".len(), Category::Entity),
+        (fuchi_s, "縁".len(), Category::Entity),
+        (jis_s, "5905".len(), Category::Id),
+        (kamachi_s, "框。".len(), Category::Entity),
+        (oak_s, "オーク".len(), Category::Entity),
+    ] {
+        raw_spans.push(DetectedSpan {
+            start: st,
+            end: st + len,
+            category: cat,
+            custom_category: None,
+            layer: Layer::Layer2,
+            irreversible: false,
+            priority: 0,
+            score: 0.9,
+        });
+    }
+
+    let terms = vec![
+        "オーク".to_string(),
+        "メープル".to_string(),
+        "巾木".to_string(),
+        "笠木".to_string(),
+        "廻り縁".to_string(),
+        "JIS A 5905".to_string(),
+        "框".to_string(),
+    ];
+    let excl_res = compile_regex_list(&[r"FL\d+-[A-Z]+-[A-Z]+".to_string()]).unwrap();
+    let kept = filter_excluded_spans(doc, raw_spans, &terms, &excl_res);
+    let kept_texts: Vec<&str> = kept.iter().map(|s| &doc[s.start..s.end]).collect();
+    assert_eq!(
+        kept_texts,
+        vec![
+            "オーク建材株式会社",
+            "メープル 花子",
+            "巾木 健太",
+            "東京都江東区笠木町1-2-3",
+            "FL12-OAK-NA商事株式会社",
+        ]
+    );
+}
+
+#[test]
+fn test_v042_fullwidth_and_idn_email_and_custom_category() {
+    use syki_filter_core::layer1_rules::{
+        compile_custom_pattern, detect_custom_pattern_spans, detect_layer1_spans,
+    };
+    use syki_filter_core::{EnabledGroups, FilterPreset};
+
+    let text = "連絡先はｔａｎａｋａ＠ｅｘａｍｐｌｅ．ｃｏ．ｊｐとuser@例え.jpおよびtest@example.comです。";
+    let spans = detect_layer1_spans(text, &[], EnabledGroups::from_preset(FilterPreset::Strict));
+    let emails: Vec<&str> = spans
+        .iter()
+        .filter(|s| s.category == Category::Email)
+        .map(|s| &text[s.start..s.end])
+        .collect();
+    assert_eq!(
+        emails,
+        vec![
+            "ｔａｎａｋａ＠ｅｘａｍｐｌｅ．ｃｏ．ｊｐ",
+            "user@例え.jp",
+            "test@example.com",
+        ]
+    );
+
+    let spec = compile_custom_pattern(r"SPEC-\d{4}", "tech", vec![]).unwrap();
+    let custom_doc = "図面SPEC-1234を参照";
+    let custom_spans = detect_custom_pattern_spans(custom_doc, &[spec]);
+    assert_eq!(custom_spans.len(), 1);
+    assert_eq!(custom_spans[0].token_prefix(), "TECH");
+    assert_eq!(custom_spans[0].event_category_name(), "tech");
+    let masked = mask_with_spans(custom_doc, &custom_spans, &PlaceholderFormat::default());
+    assert_eq!(masked.masked_text, "図面[[TECH_A]]を参照");
+    assert_eq!(masked.mappings[0].custom_category.as_deref(), Some("tech"));
 }

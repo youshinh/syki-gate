@@ -13,7 +13,7 @@ fn test_vault_bijective_per_session_and_lru_ttl() {
         start: 0,
         end: "株式会社アルファ".len(),
         category: Category::Org,
-        layer: Layer::Layer2,
+        custom_category: None, layer: Layer::Layer2,
         irreversible: false,
         priority: 0,
         score: 0.95,
@@ -28,7 +28,7 @@ fn test_vault_bijective_per_session_and_lru_ttl() {
         start: 0,
         end: "株式会社アルファ".len(),
         category: Category::Org,
-        layer: Layer::Layer2,
+        custom_category: None, layer: Layer::Layer2,
         irreversible: false,
         priority: 0,
         score: 0.95,
@@ -38,7 +38,7 @@ fn test_vault_bijective_per_session_and_lru_ttl() {
         start: b_start,
         end: b_start + "株式会社ベータ".len(),
         category: Category::Org,
-        layer: Layer::Layer2,
+        custom_category: None, layer: Layer::Layer2,
         irreversible: false,
         priority: 0,
         score: 0.95,
@@ -52,7 +52,7 @@ fn test_vault_bijective_per_session_and_lru_ttl() {
         start: 0,
         end: "株式会社ベータ".len(),
         category: Category::Org,
-        layer: Layer::Layer2,
+        custom_category: None, layer: Layer::Layer2,
         irreversible: false,
         priority: 0,
         score: 0.95,
@@ -86,7 +86,7 @@ fn test_span_cache_keyed_blake3_salted() {
         start: 0,
         end: 5,
         category: Category::Entity,
-        layer: Layer::Layer2,
+        custom_category: None, layer: Layer::Layer2,
         irreversible: false,
         priority: 0,
         score: 0.9,
@@ -135,4 +135,39 @@ fn test_session_mode_override() {
 
     store.get_or_create_mut("s1").set_mode(None);
     assert_eq!(store.session_mode("s1"), None);
+}
+
+#[test]
+fn test_custom_category_vault_roundtrip() {
+    let mut store = VaultStore::new(4, Duration::from_secs(60), PlaceholderFormat::default());
+    let text = "仕様T-100と図面D-200を参照";
+    let t_s = text.find("T-100").unwrap();
+    let d_s = text.find("D-200").unwrap();
+    let spans = vec![
+        DetectedSpan {
+            start: t_s,
+            end: t_s + "T-100".len(),
+            category: Category::Custom,
+            custom_category: Some("tech".to_string()),
+            layer: Layer::Layer1,
+            irreversible: false,
+            priority: 2,
+            score: 1.0,
+        },
+        DetectedSpan {
+            start: d_s,
+            end: d_s + "D-200".len(),
+            category: Category::Custom,
+            custom_category: Some("drawing".to_string()),
+            layer: Layer::Layer1,
+            irreversible: false,
+            priority: 2,
+            score: 1.0,
+        },
+    ];
+    let vault = store.get_or_create_mut("custom-cat");
+    let masked = vault.apply_spans(text, &spans);
+    assert_eq!(masked.masked_text, "仕様[[TECH_A]]と図面[[DRAWING_A]]を参照");
+    let restored = vault.unmask(&masked.masked_text, false);
+    assert_eq!(restored.restored_text, text);
 }

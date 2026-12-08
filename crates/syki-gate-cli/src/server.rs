@@ -905,7 +905,7 @@ async fn dispatch_tool(
             let mut cat_counts: BTreeMap<String, usize> = BTreeMap::new();
             let mut span_positions = Vec::with_capacity(spans.len());
             for s in &spans {
-                let p = s.category.token_prefix().to_string();
+                let p = s.event_category_name();
                 cats.insert(p.clone());
                 *cat_counts.entry(p).or_insert(0) += 1;
                 span_positions.push((s.start, s.end.saturating_sub(s.start)));
@@ -996,7 +996,7 @@ async fn dispatch_tool(
             let mut cat_counts: BTreeMap<String, usize> = BTreeMap::new();
             let mut span_positions = Vec::with_capacity(spans.len());
             for s in &spans {
-                let p = s.category.token_prefix().to_string();
+                let p = s.event_category_name();
                 cats.insert(p.clone());
                 *cat_counts.entry(p).or_insert(0) += 1;
                 span_positions.push((s.start, s.end.saturating_sub(s.start)));
@@ -1020,10 +1020,20 @@ async fn dispatch_tool(
             let span_meta: Vec<Value> = spans
                 .iter()
                 .map(|s| {
+                    let cat_val = if s.category == syki_filter_core::Category::Custom {
+                        s.custom_category
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|c| !c.is_empty())
+                            .map(|c| json!(c))
+                            .unwrap_or_else(|| json!(s.category))
+                    } else {
+                        json!(s.category)
+                    };
                     json!({
                         "start": s.start,
                         "end": s.end,
-                        "category": s.category,
+                        "category": cat_val,
                         "layer": s.layer as u8,
                         "irreversible": s.irreversible,
                         "score": s.score,
@@ -1092,7 +1102,7 @@ async fn dispatch_tool(
                     any_truncated = true;
                 }
                 for s in &spans {
-                    let p = s.category.token_prefix().to_string();
+                    let p = s.event_category_name();
                     cats.insert(p.clone());
                     *cat_counts.entry(p).or_insert(0) += 1;
                 }

@@ -105,7 +105,12 @@ fn re_key() -> &'static Regex {
 
 fn re_email() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(
+            r"[A-Za-z0-9Ａ-Ｚａ-ｚ０-９._%+\-．＿％＋－]+[@＠](?:[\p{L}\p{N}](?:[\p{L}\p{N}\-－]*[\p{L}\p{N}])?[.．])+[A-Za-zＡ-Ｚａ-ｚ]{2,}",
+        )
+        .unwrap()
+    })
 }
 
 fn re_address() -> &'static Regex {
@@ -240,7 +245,7 @@ pub fn detect_layer1_spans(
                         layer: Layer::Layer1,
                         irreversible: false,
                         priority: 2,
-                        score: 1.0,
+                        custom_category: None, score: 1.0,
                     });
                 }
                 from = end;
@@ -270,7 +275,7 @@ pub fn detect_layer1_spans(
                     layer: Layer::Layer1,
                     irreversible: false,
                     priority: 1,
-                    score: 1.0,
+                    custom_category: None, score: 1.0,
                 });
             }
         }
@@ -289,7 +294,7 @@ pub fn detect_layer1_spans(
                     layer: Layer::Layer1,
                     irreversible: false,
                     priority: 1,
-                    score: 1.0,
+                    custom_category: None, score: 1.0,
                 });
             }
         }
@@ -310,7 +315,7 @@ pub fn detect_layer1_spans(
                 layer: Layer::Layer1,
                 irreversible: false,
                 priority: 2,
-                score: 1.0,
+                custom_category: None, score: 1.0,
             });
         }
     }
@@ -354,7 +359,7 @@ pub fn detect_layer1_spans(
                     layer: Layer::Layer1,
                     irreversible: false,
                     priority: 1,
-                    score: 1.0,
+                    custom_category: None, score: 1.0,
                 });
             }
         }
@@ -370,7 +375,7 @@ pub fn detect_layer1_spans(
                         layer: Layer::Layer1,
                         irreversible: false,
                         priority: 1,
-                        score: 1.0,
+                        custom_category: None, score: 1.0,
                     });
                 }
             }
@@ -402,7 +407,7 @@ pub fn detect_layer1_spans(
                     layer: Layer::Layer1,
                     irreversible: false,
                     priority: 1,
-                    score: 1.0,
+                    custom_category: None, score: 1.0,
                 });
             }
         }
@@ -430,7 +435,7 @@ pub fn detect_layer1_spans(
                     layer: Layer::Layer1,
                     irreversible: false,
                     priority: 1,
-                    score: 1.0,
+                    custom_category: None, score: 1.0,
                 });
             }
         }
@@ -458,7 +463,7 @@ pub fn detect_layer1_spans(
                     layer: Layer::Layer1,
                     irreversible: false,
                     priority: 1,
-                    score: 1.0,
+                    custom_category: None, score: 1.0,
                 });
             }
         }
@@ -491,7 +496,7 @@ pub fn detect_layer1_spans(
                     layer: Layer::Layer1,
                     irreversible: false,
                     priority: 1,
-                    score: 1.0,
+                    custom_category: None, score: 1.0,
                 });
             }
         }
@@ -514,7 +519,7 @@ pub fn detect_layer1_spans(
                     layer: Layer::Layer1,
                     irreversible: false,
                     priority: 1,
-                    score: 1.0,
+                    custom_category: None, score: 1.0,
                 });
             }
         }
@@ -563,7 +568,7 @@ pub fn detect_layer1_spans(
                     layer: Layer::Layer1,
                     irreversible: false,
                     priority: 1,
-                    score: 1.0,
+                    custom_category: None, score: 1.0,
                 });
             }
         }
@@ -690,7 +695,7 @@ fn detect_table_financial_spans(
                                         layer: Layer::Layer1,
                                         irreversible: false,
                                         priority: 1,
-                                        score: 1.0,
+                                        custom_category: None, score: 1.0,
                                     });
                                 }
                             }
@@ -744,7 +749,7 @@ fn detect_table_financial_spans(
                             layer: Layer::Layer1,
                             irreversible: false,
                             priority: 1,
-                            score: 1.0,
+                            custom_category: None, score: 1.0,
                         });
                     }
                 }
@@ -774,6 +779,7 @@ pub fn parse_category_name(name: &str) -> Category {
 pub struct CustomPatternSpec {
     pub regex: Regex,
     pub category: Category,
+    pub custom_category: Option<String>,
     pub columns: Vec<String>,
 }
 
@@ -783,9 +789,20 @@ pub fn compile_custom_pattern(
     columns: Vec<String>,
 ) -> Result<CustomPatternSpec, String> {
     let regex = Regex::new(pattern).map_err(|e| format!("Invalid custom_pattern '{pattern}': {e}"))?;
+    let parsed = parse_category_name(category);
+    let trimmed = category.trim();
+    let custom_category = if parsed == Category::Custom
+        && !trimmed.is_empty()
+        && !matches!(trimmed.to_ascii_lowercase().as_str(), "custom" | "カスタム")
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    };
     Ok(CustomPatternSpec {
         regex,
-        category: parse_category_name(category),
+        category: parsed,
+        custom_category,
         columns,
     })
 }
@@ -807,6 +824,7 @@ pub fn detect_custom_pattern_spans(text: &str, specs: &[CustomPatternSpec]) -> V
                         start: m.start(),
                         end: m.end(),
                         category: spec.category,
+                        custom_category: spec.custom_category.clone(),
                         layer: Layer::Layer1,
                         irreversible: false,
                         priority: 2,
@@ -900,6 +918,7 @@ fn detect_table_custom_spans(text: &str, spec: &CustomPatternSpec, out: &mut Vec
                                         start: row_off + cell_start + m.start(),
                                         end: row_off + cell_start + m.end(),
                                         category: spec.category,
+                                        custom_category: spec.custom_category.clone(),
                                         layer: Layer::Layer1,
                                         irreversible: false,
                                         priority: 2,
@@ -957,30 +976,71 @@ impl CompiledPatternRules {
     }
 }
 
-fn merge_intervals(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    if ranges.is_empty() {
-        return ranges;
-    }
-    ranges.sort_unstable();
-    let mut merged = Vec::with_capacity(ranges.len());
-    merged.push(ranges[0]);
-    for (s, e) in ranges.into_iter().skip(1) {
-        let last = merged.last_mut().unwrap();
-        if s <= last.1 {
-            last.1 = last.1.max(e);
-        } else {
-            merged.push((s, e));
-        }
-    }
-    merged
+fn is_ignorable_edge_char(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '、' | '。'
+                | '，'
+                | '．'
+                | ','
+                | '.'
+                | '：'
+                | ':'
+                | '；'
+                | ';'
+                | '！'
+                | '!'
+                | '？'
+                | '?'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '('
+                | ')'
+                | '（'
+                | '）'
+                | '['
+                | ']'
+                | '［'
+                | '］'
+                | '"'
+                | '\''
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+        )
 }
 
-fn interval_overlaps(merged: &[(usize, usize)], start: usize, end: usize) -> bool {
-    if merged.is_empty() || start >= end {
-        return false;
+fn trim_ignorable_edges(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let slice = text.get(start..end)?;
+    let leading = slice
+        .char_indices()
+        .find(|(_, c)| !is_ignorable_edge_char(*c))
+        .map(|(i, _)| i)?;
+    let trailing_end = slice
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !is_ignorable_edge_char(*c))
+        .map(|(i, c)| i + c.len_utf8())?;
+    if leading >= trailing_end {
+        return None;
     }
-    let idx = merged.partition_point(|&(s, _)| s < end);
-    idx > 0 && merged[idx - 1].1 > start
+    Some((start + leading, start + trailing_end))
+}
+
+fn interval_contained_in(sorted_ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
+    for &(es, ee) in sorted_ranges {
+        if es > start {
+            break;
+        }
+        if end <= ee {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn filter_excluded_spans(
@@ -1002,7 +1062,17 @@ pub fn filter_excluded_spans(
             excl_ranges.push((idx, idx + term.len()));
         }
     }
-    let merged_excl = merge_intervals(excl_ranges);
+    for re in exclude_regexes {
+        for m in re.find_iter(text) {
+            if m.end() > m.start() {
+                excl_ranges.push((m.start(), m.end()));
+            }
+        }
+    }
+    if excl_ranges.is_empty() {
+        return spans;
+    }
+    excl_ranges.sort_unstable();
 
     spans
         .into_iter()
@@ -1010,17 +1080,10 @@ pub fn filter_excluded_spans(
             if sp.layer == Layer::Layer0 {
                 return true;
             }
-            if interval_overlaps(&merged_excl, sp.start, sp.end) {
-                return false;
-            }
-            if !exclude_regexes.is_empty() {
-                if let Some(slice) = text.get(sp.start..sp.end) {
-                    if exclude_regexes.iter().any(|re| re.is_match(slice)) {
-                        return false;
-                    }
-                }
-            }
-            true
+            let Some((ts, te)) = trim_ignorable_edges(text, sp.start, sp.end) else {
+                return true;
+            };
+            !interval_contained_in(&excl_ranges, ts, te)
         })
         .collect()
 }

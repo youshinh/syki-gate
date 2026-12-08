@@ -59,6 +59,27 @@ impl Category {
         }
     }
 
+    pub fn sanitize_custom_prefix(raw: &str) -> Option<String> {
+        let cleaned: String = raw
+            .trim()
+            .chars()
+            .filter_map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    Some(c.to_ascii_uppercase())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if cleaned.is_empty()
+            || cleaned == "CUSTOM"
+            || !cleaned.chars().next()?.is_ascii_alphabetic()
+        {
+            return None;
+        }
+        Some(cleaned)
+    }
+
     pub fn ja_label(self) -> &'static str {
         match self {
             Category::Org => "組織",
@@ -125,10 +146,37 @@ pub struct DetectedSpan {
     /// UTF-8 byte offset (exclusive)
     pub end: usize,
     pub category: Category,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_category: Option<String>,
     pub layer: Layer,
     pub irreversible: bool,
     pub priority: i32,
     pub score: f32,
+}
+
+impl DetectedSpan {
+    pub fn token_prefix(&self) -> String {
+        if self.category == Category::Custom {
+            if let Some(ref custom) = self.custom_category {
+                if let Some(p) = Category::sanitize_custom_prefix(custom) {
+                    return p;
+                }
+            }
+        }
+        self.category.token_prefix().to_string()
+    }
+
+    pub fn event_category_name(&self) -> String {
+        if self.category == Category::Custom {
+            if let Some(ref custom) = self.custom_category {
+                let t = custom.trim();
+                if !t.is_empty() {
+                    return t.to_string();
+                }
+            }
+        }
+        self.category.token_prefix().to_string()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

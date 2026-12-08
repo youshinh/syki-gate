@@ -21,6 +21,8 @@ enum Commands {
     Serve {
         #[arg(long)]
         config: Option<PathBuf>,
+        #[arg(long)]
+        token_path: Option<PathBuf>,
     },
     /// Stateless stdio <-> HTTP MCP bridge (does not initialize ONNX Runtime)
     Mcp {
@@ -36,6 +38,16 @@ enum Commands {
     },
 }
 
+fn resolve_token_path(cli_path: Option<PathBuf>) -> PathBuf {
+    cli_path
+        .or_else(|| {
+            std::env::var_os("SYKI_TOKEN_PATH")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(win_sec::default_token_path)
+}
+
 fn main() {
     let cli = Cli::parse();
 
@@ -47,13 +59,13 @@ fn main() {
             }
         }
         Commands::Mcp { url, token_path } => {
-            let tok_path = token_path.unwrap_or_else(win_sec::default_token_path);
+            let tok_path = resolve_token_path(token_path);
             if let Err(e) = mcp_bridge::run_mcp_bridge(&url, &tok_path) {
                 eprintln!("[syki-gate mcp] ERROR: {e}");
                 std::process::exit(1);
             }
         }
-        Commands::Serve { config } => {
+        Commands::Serve { config, token_path } => {
             tracing_subscriber::fmt()
                 .with_env_filter(EnvFilter::from_default_env())
                 .with_writer(std::io::stderr)
@@ -128,8 +140,8 @@ fn main() {
             };
 
             let token = win_sec::generate_session_token();
-            let token_path = win_sec::default_token_path();
-            if let Err(e) = win_sec::write_session_token_atomic(&token_path, &token) {
+            let tok_path = resolve_token_path(token_path);
+            if let Err(e) = win_sec::write_session_token_atomic(&tok_path, &token) {
                 eprintln!("[syki-gate serve] Failed to write session token: {e}");
                 std::process::exit(1);
             }
